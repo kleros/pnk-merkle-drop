@@ -2,13 +2,7 @@ import assert from "assert/strict";
 import { describe, it } from "node:test";
 import { CHAINS } from "../src/config.js";
 import { BigNumber } from "ethers";
-import {
-  executionSteps,
-  ledgerParameter,
-  seedingInstructions,
-  seedingTransaction,
-  trezorOnePages,
-} from "../src/seeding.js";
+import { executionSteps, seedingInstructions, seedingTransaction, trezorOnePages } from "../src/seeding.js";
 
 // Ethereum's September 2026 drop, from the published snapshot-2026-09.json, seeded as week 67 in
 // 0x2a753bce2f6fe061f69767d1f55880888bcee4bbbe58ce5c025d9aa8e4d5434f.
@@ -26,71 +20,33 @@ describe("seeding transaction", () => {
     );
   });
 
-  it("shows the parameters the way Ledger's Ethereum app does", () => {
-    assert.deepEqual(seedingTransaction(september).parameters.map(ledgerParameter), [
-      "00:00:00:43",
-      "091D2F0ACB2FC4BB:9E4D7AA50B5072EC:F64DE9F83CB2195D:CD0BEB84BE22BED0",
-      "00:00:0294AD:57D32E7CA7EB2547",
-    ]);
-    // a group's leading zero bytes are dropped, so a group can be shorter than 16 characters
-    assert.equal(
-      ledgerParameter(`0x00ab${"11".repeat(30)}`),
-      "AB111111111111:1111111111111111:1111111111111111:1111111111111111"
-    );
-  });
-
-  // keccak256(uint256(100) ‖ calldata), the same as `cast keccak $(cast concat-hex $(cast to-uint256 100) <calldata>)`
-  it("has the ERC-8213 calldata digest a Trezor shows", () => {
-    assert.equal(
-      seedingTransaction(september).digest,
-      "0xd4de4b7eeccc720e4f9e83b947906d298ec94863120454f6875eccdfce6b671f"
-    );
-  });
-
-  it("prints the link and the device's screens for the September 2026 seeding, line for line", () => {
+  it("prints the link and the Trezor One's screens for the September 2026 seeding, line for line", () => {
     const [mainnet] = CHAINS;
     const data = seedingTransaction(september).data;
     assert.deepEqual(seedingInstructions({ ...mainnet, ...september }), [
       `http://127.0.0.1:8765/?chainId=1&to=0xdbc3088Dfebc3cc6A84B0271DaDe2696DB00Af38&data=${data}`,
-      "On the device, every one of these has to match a second person's verify-snapshot.js output:",
-      "  From        0x28A81EC3045F079DCf051BA2F3280335D18144cC   (the page sends from no other account; a Trezor doesn't show it)",
-      "  To          0xdbc3088Dfebc3cc6A84B0271DaDe2696DB00Af38",
-      "  Network     the page only sends once the wallet is on chain 1; a Trezor One's fee screens say ETH",
-      '  Amount      0 (a Trezor One shows "Send message to" the address; other devices may show no amount)',
-      '  Trezor One, "Transaction data:", in 5 pages:',
-      "    4CD488AB00000000 0000000000000000 0000000000000000   ... 24/100 bytes",
-      "    0000000000000000 00000043091D2F0A CB2FC4BB9E4D7AA5   ... 48/100 bytes",
-      "    0B5072ECF64DE9F8 3CB2195DCD0BEB84 BE22BED000000000   ... 72/100 bytes",
-      "    0000000000000000 0000000000000000 000294AD57D32E7C   ... 96/100 bytes",
-      "    A7EB2547                                             100/100 bytes",
-      '    A single page ending "... 100 bytes" is firmware before 1.14.1, which doesn\'t show the week, root or amount: reject, update it, sign again',
-      '  Trezor Safe or Model T, "View data and hash":',
-      "    Data              100 bytes, 4cd488ab0000000000000000000000000000000000000000000000000000000000000043091d2f0acb2fc4bb9e4d7aa50b5072ecf64de9f83cb2195dcd0beb84be22bed00000000000000000000000000000000000000000000294ad57d32e7ca7eb2547",
-      "    ERC-8213 digest   d4de4b7eeccc720e4f9e83b947906d298ec94863120454f6875eccdfce6b671f   (Safe 5 and Safe 7 only)",
-      "  With a Ledger instead (Blind signing and Debug contracts on; no Network row on Ethereum):",
-      "    Selector    4CD488AB   seedAllocations",
-      "    Parameter   00:00:00:43   week 67",
-      "    Parameter   091D2F0ACB2FC4BB:9E4D7AA50B5072EC:F64DE9F83CB2195D:CD0BEB84BE22BED0   merkle root",
-      "    Parameter   00:00:0294AD:57D32E7CA7EB2547   3119959493871731907175751 wei",
+      'Trezor One: "Send message to" 0xdbc3088Dfebc3cc6A84B0271DaDe2696DB00Af38, then "Transaction data:"',
+      "  4CD488AB00000000 0000000000000000 0000000000000000   ... 24/100 bytes",
+      "  0000000000000000 00000043091D2F0A CB2FC4BB9E4D7AA5   ... 48/100 bytes",
+      "  0B5072ECF64DE9F8 3CB2195DCD0BEB84 BE22BED000000000   ... 72/100 bytes",
+      "  0000000000000000 0000000000000000 000294AD57D32E7C   ... 96/100 bytes",
+      "  A7EB2547                                             100/100 bytes",
     ]);
   });
 
-  it("seeds Gnosis on Gnosis's chain ID, and knows no other chain", () => {
-    const [mainnet, gnosis] = CHAINS;
-    const lines = seedingInstructions({ ...gnosis, ...september });
+  it("seeds Gnosis on Gnosis's chain ID, at Gnosis's MerkleRedeem, checksummed the way the device shows it", () => {
+    const [, gnosis] = CHAINS;
+    const lines = seedingInstructions({ ...gnosis, merkleRedeem: gnosis.merkleRedeem.toLowerCase(), ...september });
     assert.equal(
       lines[0],
-      `http://127.0.0.1:8765/?chainId=100&to=0xf1A9589880DbF393F32A5b2d5a0054Fa10385074&data=${
+      `http://127.0.0.1:8765/?chainId=100&to=0xf1a9589880dbf393f32a5b2d5a0054fa10385074&data=${
         seedingTransaction(september).data
       }`
     );
-    assert.ok(
-      lines.includes(
-        "  Network     the page only sends once the wallet is on chain 100; a Trezor One's fee screens name Gnosis's coin, or UNKN"
-      )
+    assert.equal(
+      lines[1],
+      'Trezor One: "Send message to" 0xf1A9589880DbF393F32A5b2d5a0054Fa10385074, then "Transaction data:"'
     );
-    assert.ok(lines.includes("  With a Ledger instead (Blind signing and Debug contracts on; Network Gnosis):"));
-    assert.throws(() => seedingInstructions({ ...mainnet, chainId: 42161, ...september }), /No known network name/);
   });
 
   it("pages the data the way a Trezor One does, whatever the length", () => {
@@ -130,18 +86,24 @@ describe("execution steps", () => {
     "  [Pre-req] In a second terminal, from snapshots/, serve the page the links open, for these files only:";
   // the command that serves it, on the line after
   const command = (lines) => lines[lines.indexOf(serve) + 1];
-  const approvePnk = "  [Pre-req] PNK should be already approved to Merkle Drop contract";
+  const approvePnk =
+    "  [Pre-req] The owner holds at least 2921589.95768397462577333 PNK on Ethereum, approved to its MerkleRedeem";
   const seedEthereum =
-    "  [1] Seed week 68 on Ethereum, 2921589.95768397462577333 PNK: open the link in the browser that has the wallet, then Check, then Send";
-  const bridge = "  [2] https://bridge.gnosischain.com/ (amount: 324621.106409330513974814)";
-  const wrap = "  [3] https://court.kleros.io and xPNK -> stPNK";
-  const approveStPnk = "  [Pre-req] stPNK should be already approved to Merkle Drop contract";
-  const seedGnosis =
-    "  [4] Seed week 63 on Gnosis, 324621.106409330513974814 stPNK: open the link in the browser that has the wallet, then Check, then Send";
+    "  [1] Seed week 68 on Ethereum: open the link in the browser that has the wallet, Check, then Send";
+  const bridge = "  [2] Bridge 324621.106409330513974814 PNK to Gnosis: https://bridge.gnosischain.com/";
+  const wrap = "  [3] Wrap it, xPNK -> stPNK: https://court.kleros.io";
+  const approveStPnk =
+    "  [Pre-req] The owner holds at least 324621.106409330513974814 stPNK on Gnosis, approved to its MerkleRedeem";
+  const seedGnosis = "  [4] Seed week 63 on Gnosis: open the link in the browser that has the wallet, Check, then Send";
 
   it("seeds Ethereum, bridges Gnosis's share and wraps it, then seeds Gnosis, in that order", () => {
     const lines = executionSteps([ethereum, xdai]);
-    assert.equal(lines[0], "Execution Steps:");
+    // what the device is checked against, once, above the steps
+    assert.deepEqual(lines.slice(0, 3), [
+      "Execution Steps:",
+      `  On the Trezor, "Send message to" the address and all 5 data pages have to match a second person's verify-snapshot.js output.`,
+      `  Reject an amount in place of "message" (a transfer, not a seeding), or a single data page (firmware before 1.14.1: update it).`,
+    ]);
     assert.deepEqual(steps(lines), [serve, approvePnk, seedEthereum, bridge, wrap, approveStPnk, seedGnosis]);
     assert.equal(command(lines), "      node sign.js .cache/snapshot-2026-10.json .cache/xdai-snapshot-2026-10.json");
     // under each seeding, its link and what the device shows

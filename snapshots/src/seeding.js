@@ -1,11 +1,10 @@
 import { utils } from "ethers";
 
 /*
- * The transaction that seeds a chain's drop, written out the way a hardware wallet shows it, so that a
- * signer can hold the device's screens against values computed from the verified files rather than
- * against a web page or the run that produced them. What each device shows was read from
- * LedgerHQ/app-ethereum (1.22), trezor/trezor-firmware (2.12) and, for the Trezor One, its legacy
- * firmware (1.14.1); see "Signing" in the README.
+ * The transaction that seeds a chain's drop, written out the way the owner's Trezor One shows it, so that a
+ * signer can hold the device's screens against values computed from the verified files rather than against a
+ * web page or the run that produced them. What it shows was read from its legacy firmware (1.14.1, in
+ * trezor/trezor-firmware); see "Signing" in the README.
  */
 
 export const SEED_ALLOCATIONS = "seedAllocations(uint256,bytes32,uint256)";
@@ -37,8 +36,8 @@ export function trezorOnePages(data) {
   return pages;
 }
 
-// The drop's chains: the network name Ledger's Ethereum app shows (src/network.c; it shows none for
-// Ethereum itself), the token each chain's MerkleRedeem distributes, and where its transactions are listed.
+// The drop's chains: their name, the token each chain's MerkleRedeem distributes, and where their
+// transactions are listed.
 const NETWORKS = {
   1: { name: "Ethereum", token: "PNK", explorer: "https://etherscan.io/tx/" },
   100: { name: "Gnosis", token: "stPNK", explorer: "https://gnosisscan.io/tx/" },
@@ -78,74 +77,24 @@ export const signerChains = (chains, seedings) =>
     })
   );
 
-/**
- * A 32-byte word as Ledger's Ethereum app shows a "Parameter" with Debug contracts on: four 8-byte groups
- * in uppercase hex, joined by ":", each without its leading zero bytes, and "00" for a group of zeroes
- * (split_binary_parameter_part in LedgerHQ/app-ethereum src/features/sign_tx/logic_sign_tx.c).
- */
-export const ledgerParameter = (word) =>
-  [0, 8, 16, 24]
-    .map(
-      (start) =>
-        utils
-          .hexDataSlice(word, start, start + 8)
-          .slice(2)
-          .replace(/^(00)+/, "") || "00"
-    )
-    .join(":")
-    .toUpperCase();
-
-/** The seeding transaction's calldata, its three parameters and its ERC-8213 calldata digest. */
+/** The seeding transaction's calldata. */
 export function seedingTransaction({ week, root, amount }) {
-  const data = seedInterface.encodeFunctionData("seedAllocations", [week, root, amount]);
-  const parameters = [4, 36, 68].map((offset) => utils.hexDataSlice(data, offset, offset + 32));
-  // ERC-8213: keccak256 of the calldata's length as a 32-byte big-endian number, then the calldata.
-  const length = utils.defaultAbiCoder.encode(["uint256"], [utils.hexDataLength(data)]);
-  return {
-    data,
-    selector: utils.hexDataSlice(data, 0, 4),
-    parameters,
-    digest: utils.keccak256(utils.concat([length, data])),
-  };
+  return { data: seedInterface.encodeFunctionData("seedAllocations", [week, root, amount]) };
 }
 
 /**
- * A seeding's link to the seeding page, on a line of its own so it can be copied whole, then what the hardware
- * wallet has to show for it: on a Trezor One, on the other Trezors and on a Ledger.
+ * A seeding's link to the seeding page, on a line of its own so it can be copied whole, then what the owner's
+ * Trezor One shows for it: the address it sends to ("message" is how it shows a transaction of no value), then
+ * the data, which is the whole call, `seedAllocations` and its week, root and amount.
  *
  * @returns {string[]} The lines to print, under the seeding's step.
  */
-export function seedingInstructions({ chainId, merkleRedeem, owner, week, root, amount }) {
-  const network = networkOf(chainId);
-  const { data, selector, parameters, digest } = seedingTransaction({ week, root, amount });
-  // A Trezor Safe or Model T shows hex in lowercase without 0x.
-  const bare = (hex) => hex.slice(2);
+export function seedingInstructions({ chainId, merkleRedeem, week, root, amount }) {
+  const { data } = seedingTransaction({ week, root, amount });
   return [
     signerUrl({ chainId, merkleRedeem, data }),
-    `On the device, every one of these has to match a second person's verify-snapshot.js output:`,
-    `  From        ${owner}   (the page sends from no other account; a Trezor doesn't show it)`,
-    `  To          ${merkleRedeem}`,
-    // A Trezor One's fee screens give the amounts in the network's coin, its definition's symbol, which a device that
-    // has none for the chain (the wallet sends it) shows as UNKN (UNKNOWN_NETWORK in legacy/firmware).
-    chainId === 1
-      ? `  Network     the page only sends once the wallet is on chain 1; a Trezor One's fee screens say ETH`
-      : `  Network     the page only sends once the wallet is on chain ${chainId}; a Trezor One's fee screens name ` +
-        `${network.name}'s coin, or UNKN`,
-    `  Amount      0 (a Trezor One shows "Send message to" the address; other devices may show no amount)`,
-    `  Trezor One, "Transaction data:", in 5 pages:`,
-    ...trezorOnePages(data).map((page) => `    ${page}`),
-    `    A single page ending "... 100 bytes" is firmware before 1.14.1, which doesn't show the week, root or ` +
-      `amount: reject, update it, sign again`,
-    `  Trezor Safe or Model T, "View data and hash":`,
-    `    Data              ${utils.hexDataLength(data)} bytes, ${bare(data)}`,
-    `    ERC-8213 digest   ${bare(digest)}   (Safe 5 and Safe 7 only)`,
-    chainId === 1
-      ? `  With a Ledger instead (Blind signing and Debug contracts on; no Network row on Ethereum):`
-      : `  With a Ledger instead (Blind signing and Debug contracts on; Network ${network.name}):`,
-    `    Selector    ${bare(selector).toUpperCase()}   seedAllocations`,
-    `    Parameter   ${ledgerParameter(parameters[0])}   week ${week}`,
-    `    Parameter   ${ledgerParameter(parameters[1])}   merkle root`,
-    `    Parameter   ${ledgerParameter(parameters[2])}   ${amount} wei`,
+    `Trezor One: "Send message to" ${utils.getAddress(merkleRedeem)}, then "Transaction data:"`,
+    ...trezorOnePages(data).map((page) => `  ${page}`),
   ];
 }
 
@@ -165,14 +114,18 @@ export function executionSteps(seedings) {
   if (seedings.some((seeding) => seeding !== mainnet && seeding !== gnosis)) {
     throw new Error("There are execution steps for Ethereum and Gnosis seedings only, one of each");
   }
-  const step = (number, seeding) => {
+  const holds = (seeding) => {
     const { name, token } = networkOf(seeding.chainId);
+    const amount = utils.formatEther(seeding.amount);
+    return `  [Pre-req] The owner holds at least ${amount} ${token} on ${name}, approved to its MerkleRedeem`;
+  };
+  const step = (number, seeding) => {
+    const { name } = networkOf(seeding.chainId);
     if (seeding.status === "seeded") {
       return [`  [${number}] Week ${seeding.week} on ${name} is already seeded with this exact root: nothing to sign.`];
     }
     return [
-      `  [${number}] Seed week ${seeding.week} on ${name}, ${utils.formatEther(seeding.amount)} ${token}: ` +
-        "open the link in the browser that has the wallet, then Check, then Send",
+      `  [${number}] Seed week ${seeding.week} on ${name}: open the link in the browser that has the wallet, Check, then Send`,
       ...seedingInstructions(seeding).map((line) => `      ${line}`),
     ];
   };
@@ -184,22 +137,24 @@ export function executionSteps(seedings) {
       if (!file) throw new Error(`The ${networkOf(chainId).name} seeding has no snapshot file to start sign.js with`);
       return file;
     });
-    // the command on a line of its own, so it can be copied up to the end of the line
     lines.push(
+      `  On the Trezor, "Send message to" the address and all 5 data pages have to match a second person's verify-snapshot.js output.`,
+      `  Reject an amount in place of "message" (a transfer, not a seeding), or a single data page (firmware before 1.14.1: update it).`,
       "  [Pre-req] In a second terminal, from snapshots/, serve the page the links open, for these files only:",
+      // the command on a line of its own, so it can be copied up to the end of the line
       `      node sign.js ${files.join(" ")}`
     );
   }
   if (mainnet) {
-    if (mainnet.status !== "seeded") lines.push("  [Pre-req] PNK should be already approved to Merkle Drop contract");
+    if (mainnet.status !== "seeded") lines.push(holds(mainnet));
     lines.push(...step(1, mainnet));
   }
   if (gnosis) {
     if (gnosis.status !== "seeded") {
       lines.push(
-        `  [2] https://bridge.gnosischain.com/ (amount: ${utils.formatEther(gnosis.amount)})`,
-        "  [3] https://court.kleros.io and xPNK -> stPNK",
-        "  [Pre-req] stPNK should be already approved to Merkle Drop contract"
+        `  [2] Bridge ${utils.formatEther(gnosis.amount)} PNK to Gnosis: https://bridge.gnosischain.com/`,
+        "  [3] Wrap it, xPNK -> stPNK: https://court.kleros.io",
+        holds(gnosis)
       );
     }
     lines.push(...step(4, gnosis));

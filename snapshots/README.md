@@ -153,7 +153,7 @@ The run ends with everything needed to make the drop claimable:
    [court.kleros.io](https://court.kleros.io), and seed the Gnosis merkle drop contract. Each
    seeding is signed as described in [Signing](#signing): the steps give each seeding as a link to
    the page `node sign.js` serves, which has the browser wallet sign it, followed by what the
-   hardware wallet should show. The owner has to hold the month's PNK (Mainnet) and, once bridged
+   owner's Trezor One should show. The owner has to hold the month's PNK (Mainnet) and, once bridged
    and wrapped, stPNK (Gnosis), and its allowances for the merkle drop contracts must already be in
    place.
 2. **Open a PR to [kleros/court](https://github.com/kleros/court)** adding the printed IPFS URLs
@@ -254,18 +254,20 @@ checked on the hardware wallet against a block computed independently, on anothe
    wallet. Signing with `cast send --trezor` was given up: a Trezor One takes its PIN and passphrase
    from the computer, which cast can't give it, and the owner's account is on a Trezor One with a
    passphrase.
-3. On the device, every value is checked against the block from step 1, not against the page or the
-   block `cli.js` printed: the To address and the data. A Trezor One shows "Send message to" the
-   address, then, from firmware 1.14.1 on, pages through the 100 bytes of data, 24 at a time, the way
-   the block lists them. Earlier firmware shows only the first page, ending "... 100 bytes", which
-   doesn't reach the week, the root or the amount: reject the transaction, update the firmware, and
-   sign again. A Trezor Safe or Model T, under "View data and hash", shows the 100 bytes, and on a
-   Safe 5 or Safe 7 also their ERC-8213 digest. A Trezor doesn't show the sending account: the page
-   sends from no account but the owner. Nor does it name the network, though a Trezor One's fee
-   screens give the network's coin (ETH on Ethereum); the page only sends once the wallet is on the
-   chain. A Ledger, with Blind signing and Debug contracts on, also shows the From address, names the
-   network for Gnosis, and shows the selector `4CD488AB` and each parameter, to compare group by
-   group. Any difference means rejecting the transaction.
+3. On the device, the To address and the data are checked against the block from step 1, not against
+   the page or the block `cli.js` printed. The block is what the owner's Trezor One shows: "Send
+   message to" the address ("message" being how it shows a call of no value), then, from firmware
+   1.14.1 on, the 100 bytes of data in 5 pages of 24, the way the block lists them. Those 100 bytes
+   are the whole call, `seedAllocations` (`4CD488AB`) and its week, root and amount, so every page has
+   to match. An amount in place of "message" is a transfer, not a seeding: a token transfer shows its
+   recipient as the address, which can be the MerkleRedeem's, and no data pages, and would lock the
+   tokens in the MerkleRedeem for good. Earlier firmware shows only the first page, which doesn't
+   reach the week, the root or the amount: reject the transaction, update the firmware, and sign
+   again. The sending account and the network, which the device doesn't show, don't need checking:
+   the MerkleRedeem only takes a seeding from its owner, and a seeding sent on the other chain only
+   costs gas, since neither MerkleRedeem address holds a contract there that accepts it. Another
+   device that shows the data in hex is checked against the link's `data=`, the same 100 bytes. Any
+   difference means rejecting the transaction.
 
 This catches a web page, browser extension or laptop that changes the transaction between the files
 and the device, and a file edited after the run. It can't catch a file that is wrong from the start
