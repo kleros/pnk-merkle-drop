@@ -173,7 +173,9 @@ The run ends with everything needed to make the drop claimable:
    the page `node sign.js` serves, which has the browser wallet sign it, followed by what the
    owner's Trezor One should show. The owner has to hold the month's PNK (Mainnet) and, once bridged
    and wrapped, stPNK (Gnosis), and its allowances for the merkle drop contracts must already be in
-   place.
+   place. Once the merkle drop contracts are owned by a Safe, its owners seed them with two Safe
+   transactions instead, bridging and wrapping included: see
+   [Seeding from a Safe](#seeding-from-a-safe).
 2. **Open a PR to [kleros/court](https://github.com/kleros/court)** adding the printed IPFS URLs
    to `src/assets/snapshots.json` — the source of truth. (`public/snapshots.json`, which the
    frontend serves and this tool reads back, is generated from it by `scripts/emit-snapshots.js`
@@ -259,8 +261,10 @@ was pinned to IPFS rather than a local copy, download it first under its own nam
 `curl -o snapshot-2026-09.json https://cdn.kleros.link/ipfs/<cid>/snapshot-2026-09.json`. Once every
 check has passed, it prints the execution steps `cli.js` prints, bridging included, for the weeks
 that aren't seeded yet: each seeding's link to the seeding page, and the transaction the way the
-hardware wallet will show it. Given only one chain's file, it says it couldn't check the split
-between the chains, and it refuses two files of the same chain and period.
+hardware wallet will show it, or, when a Safe seeds them, the Safe's batch files, which it writes
+next to the snapshot files, and its transactions' hashes. Given only one chain's file, it says it
+couldn't check the split between the chains, and stops before a Safe's steps, which need both. It
+refuses two files of the same chain and period.
 
 ### Signing
 
@@ -316,6 +320,47 @@ and the device, and a file edited after the run. It can't catch a file that is w
 but consistent with itself: the second person checks that the files are what gets signed, not that
 the drop is right.
 
+### Seeding from a Safe
+
+Once a Safe owns both merkle drop contracts, its owners seed the drops themselves, and the month's PNK
+never leaves the Safe for anyone's account. The run and `verify-snapshot.js` read each MerkleRedeem's
+`owner()`, and stop unless it is the `owner` in `src/config.js`. When that owner is a Safe (1.4.1, the
+version the batches are built for), they write a batch for Safe{Wallet}'s Transaction Builder next to
+the snapshot files, `safe-ethereum-<period>.json` and `safe-gnosis-<period>.json`, and print what each
+call does:
+
+- **Ethereum**: approve and `seedAllocations` Ethereum's drop, then approve and `relayTokens` Gnosis's
+  share to the OmniBridge, for the Safe's own address on Gnosis.
+- **Gnosis**: approve the bridged xPNK to stPNK, `deposit` it into stPNK, then approve and
+  `seedAllocations` Gnosis's drop.
+
+Each batch approves exactly what it spends, so nothing is left approved, which PNK needs: a MiniMe
+token, it refuses to change an allowance that isn't 0. Gnosis's share is bridged in the transaction that
+seeds Ethereum, so once Ethereum's week is seeded it isn't bridged again, and the batches are only made
+from both chains' files of the period.
+
+An owner opens the Safe's Transaction Builder from the printed link, drags in the chain's batch file,
+then Create batch and Send batch. The owners check every call Safe{Wallet} shows against a second
+person's `verify-snapshot.js` output, as in [Signing](#signing), and sign only if their device shows the
+domain hash, message hash and safeTxHash it prints. Those are for the Safe's next nonce: if Safe{Wallet}
+gives the batch a later one, transactions are queued before it, and `verify-snapshot.js` is run again
+once they are executed, for that nonce's hashes. The Gnosis transaction can be signed right away,
+but only executes once the bridge has delivered the xPNK to the Safe: until then it reverts (`GS013`)
+without using up the nonce.
+
+**Handing the drops to a Safe** is a one-time step, not taken yet:
+
+1. From the current owner, the account on the Trezor One, call `transferOwnership(<Safe>)` on both
+   MerkleRedeem contracts. The transfer takes effect at once and only the new owner can undo it, so a
+   wrong address loses the contract for good: check it on the device, where the call is 36 bytes of
+   data, `F2FDE38B` and then the Safe's address after 12 zero bytes.
+2. Set `owner` in `src/config.js` to the Safe, on both chains.
+
+Until both are done, the run stops before publishing anything. The Safe has to have the same address
+and owners on Gnosis, where the Ethereum batch bridges to. Whoever owns a MerkleRedeem can seed a root
+that pays out everything still unclaimed in it: with a Safe, that takes its threshold of owners rather
+than one key.
+
 ## Tests
 
 ```sh
@@ -348,12 +393,17 @@ yarn test:live   # reads the chains through the RPC URLs in .env, about 20 secon
   checks that the server answers only requests addressed to 127.0.0.1 or localhost, and that
   `sign.js` listens on 127.0.0.1. `test/redact.test.js` checks that errors print without
   the API keys, and `test/self-test.test.js` that none of them reaches the suite.
+- `test/safe.test.js` holds a Safe's batch files to the Transaction Builder's own checksum test
+  vector, and their packing and hashing to the treasury Safe's transaction 108 on Ethereum, as the
+  Safe recorded it. It pins the November 2026 seeding's batches and hashes, which on forks of both
+  chains, with the merkle drop contracts handed to that Safe, seeded that period's roots through it.
 - `test/live` reads the September 2026 exclusions at that period's blocks, where they can't change
   any more. It reads them from every source that held PNK at those blocks, so dropping one of those
   from the configuration fails it; a contract that held none can still be dropped unnoticed. It also
   checks the August 2026 claims against the deployed MerkleRedeem contracts, on their own week and
   through the state override on a week that will never be seeded, and that the contracts are still
-  owned by the account the seedings are signed from.
+  owned by the account the seedings are signed from. And that a Safe's seeding bridges PNK into the
+  xPNK that stPNK wraps.
 
 ## Implementation Details
 

@@ -70,6 +70,10 @@ describe("config", () => {
     }
   });
 
+  it("bridges Gnosis's share as the xPNK it counts as PNK on Gnosis", () => {
+    assert.equal(config.XPNK.toLowerCase(), KIP_86_PNK_ADDRESSES[100].toLowerCase());
+  });
+
   it("splits the whole reward between the chains", () => {
     const total = CHAINS.reduce((sum, { pnkDropRatio }) => sum.add(pnkDropRatio), BigNumber.from(0));
     assert.equal(total.toString(), "1000000000");

@@ -44,11 +44,12 @@ import {
   assertDropSplit,
   assertPinnedBlock,
   assertReward,
+  assertSeeder,
   assertSeedingWeek,
   assertSnapshotIntegrity,
   assertStakesAsPublished,
 } from "./src/invariants.js";
-import { executionSteps } from "./src/seeding.js";
+import { executionSteps, seedingFiles } from "./src/seeding.js";
 import { periodDates } from "./src/period.js";
 import { runSelfTest } from "./src/self-test.js";
 
@@ -635,7 +636,40 @@ const main = async () => {
       snapshot,
     });
     console.log(`  ✓ Chain ${chain.chainId}: the deployed MerkleRedeem accepts every claim as week ${week}`);
+    sinfo.seeder = await assertSeeder({
+      provider: chain.provider,
+      chainId: chain.chainId,
+      merkleRedeem: chain.merkleRedeem,
+      owner: chain.owner,
+    });
+    const { kind, threshold, owners } = sinfo.seeder;
+    console.log(
+      `  ✓ Chain ${chain.chainId}: the MerkleRedeem's owner is ${chain.owner}, as in config.js, ` +
+        (kind === "safe" ? `a Safe whose ${threshold} of ${owners.length} owners sign the seeding` : "an account")
+    );
   }
+
+  /*
+   * The steps that make the drop claimable, with the seeding transactions signed by hand on a hardware
+   * wallet (see "Signing" in the README): each seeding's link opens the page `node sign.js` serves on this
+   * machine, which checks it through the browser wallet and hands it to the wallet. When a Safe owns the
+   * MerkleRedeems, they are the Safe transactions its owners sign instead, imported from Transaction Builder
+   * batch files written next to the snapshots. Hold the device against the steps verify-snapshot.js prints on
+   * someone else's machine, not against these. Worked out before anything is published, so that a seeding
+   * that can't be built stops the run here.
+   */
+  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename, seeder }) => ({
+    ...chain,
+    week,
+    root: snapshot.merkleTree.root,
+    amount: BigNumber.from(snapshot.droppedAmount),
+    status,
+    // as written for IPFS below, which `node sign.js` reads the seeding from
+    file: `.cache/${filename}`,
+    seeder,
+  }));
+  const steps = executionSteps(seedings, { period: currentPeriod });
+  const seedingFilesToWrite = seedingFiles(seedings, { period: currentPeriod });
 
   // paste these into kleros/court
   console.log("\nIPFS URLs:");
@@ -647,23 +681,9 @@ const main = async () => {
     console.log(`  ${IPFS_GATEWAY}/${ipfsPath}`);
   }
 
-  /*
-   * The steps that make the drop claimable, with the seeding transactions signed by hand on a hardware
-   * wallet (see "Signing" in the README): each seeding's link opens the page `node sign.js` serves on this
-   * machine, which checks it through the browser wallet and hands it to the wallet. Hold the device against
-   * the steps verify-snapshot.js prints on someone else's machine, not against these.
-   */
-  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename }) => ({
-    ...chain,
-    week,
-    root: snapshot.merkleTree.root,
-    amount: BigNumber.from(snapshot.droppedAmount),
-    status,
-    // as written for IPFS above, which `node sign.js` reads the seeding from
-    file: `.cache/${filename}`,
-  }));
+  for (const { path, contents } of seedingFilesToWrite) fs.writeFileSync(path, contents);
   console.log("");
-  for (const line of executionSteps(seedings)) console.log(line);
+  for (const line of steps) console.log(line);
   console.log("");
 };
 

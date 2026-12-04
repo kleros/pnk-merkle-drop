@@ -102,6 +102,11 @@ export class FakeChain {
     return Promise.resolve({ chainId: this.chainId, name: "fake" });
   }
 
+  // A fake contract has code, any other address none.
+  getCode(address) {
+    return Promise.resolve(this.contracts.has(address.toLowerCase()) ? "0x00" : "0x");
+  }
+
   getBlockNumber() {
     return Promise.resolve(this.head);
   }
