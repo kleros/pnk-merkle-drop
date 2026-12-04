@@ -186,16 +186,17 @@ The run ends with everything needed to make the drop claimable:
 ## Automation
 
 The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `cli.js` on the 1st
-and posts the result to Slack; seeding and the kleros/court PR above stay manual. Two things are
-worth knowing about it.
+and posts the result to Slack; seeding and the kleros/court PR above stay manual. It only runs
+master's code, and runs that overlap wait for each other. Two things are worth knowing about it.
 
 **A silent month is the failure that matters.** GitHub disables scheduled workflows in a public
 repository after 60 days with no repository activity, and this repo regularly goes quiet for
-longer than that between releases. The workflow re-enables itself on every run, but that is a best
-effort rather than a guarantee — GitHub does not document the call as resetting the clock, and a
-schedule that is already disabled never runs to re-enable itself. Every other failure pages Slack;
-this one produces nothing at all. If a month goes by with no message, check whether the schedule
-is still enabled on the Actions tab before assuming nothing happened.
+longer than that between releases. The workflow re-enables itself on every run (unless someone
+disabled it by hand), but that is a best effort rather than a guarantee — GitHub does not document
+the call as resetting the clock, and a schedule that is already disabled never runs to re-enable
+itself. Failures post to Slack, but this one produces nothing at all, and neither does a scheduled
+run GitHub drops, which it says can happen, or a Slack webhook that stops working. If a month goes
+by with no message, check the Actions tab before assuming nothing happened.
 
 **Re-running is safe, but not free.** Every chain read is pinned to the period's last block, so a
 second run of the same period produces identical files, identical CIDs and identical merkle roots,
@@ -203,7 +204,9 @@ and `MerkleRedeem.seedAllocations` reverts outright on a week that already has a
 duplicate run actually costs is a confusing second Slack message for a period that may already be
 seeded. The workflow refuses to regenerate a period it has already generated for that reason;
 dispatch it with `force=true` when regenerating is genuinely what you want. A run that failed
-leaves nothing behind for that check to find, so it can simply be dispatched again.
+before generating leaves nothing behind for that check to find, so it can simply be dispatched
+again, and re-running a run is never refused because of its own files. A re-run also generates the
+period of the run it repeats, even in a later month.
 
 ## Safety checks
 

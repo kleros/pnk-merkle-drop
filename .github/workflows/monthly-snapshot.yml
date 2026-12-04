@@ -4,8 +4,8 @@ run-name: ${{ inputs.period && format('Monthly Snapshot {0}', inputs.period) || 
 
 # Generates the monthly PNK airdrop snapshots (see snapshots/README.md), pins
 # them to IPFS via Filebase, and posts the results to Slack. Seeding the drops
-# on-chain and the kleros/court PR remain manual steps, driven by the links in
-# the Slack message.
+# on-chain and the kleros/court PR remain manual steps, starting from the IPFS
+# URLs in the Slack message (see "After the run" in snapshots/README.md).
 
 on:
   schedule:
@@ -43,13 +43,18 @@ permissions:
 # The re-run protection in cli.js can only see already published snapshots, so
 # it cannot catch two runs racing each other — make sure they queue instead.
 # (Queued duplicates are then caught by the duplicate-period guard step below.)
+# `queue: max` keeps every run that waits: by default only one does, and a newer
+# one cancels it before any of its steps, the Slack message included, has run.
 concurrency:
   group: monthly-snapshot
   cancel-in-progress: false
+  queue: max
 
 jobs:
   snapshot:
-    if: github.repository == 'kleros/pnk-merkle-drop'
+    # Only master's reviewed code runs with these secrets and publishes: a
+    # dispatch from another branch would also leave the period's marker behind.
+    if: github.repository == 'kleros/pnk-merkle-drop' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -57,14 +62,15 @@ jobs:
         # (the implicit default shell does not) — without it, `node cli.js |
         # tee` would report tee's exit code and a failed run would go green.
         shell: bash
-    # The secrets are given only to the steps that use them, as in snapshots-tests.yml: not to the
-    # dependency install, which runs third-party code (yarn packs the git dependencies from source).
+    # The secrets are given only to the steps that use them, as in snapshots-tests.yml, not to the
+    # dependency install, which runs third-party code (yarn packs the git dependencies from source):
+    # that keeps the secrets from such code there, though not what it leaves behind for later steps.
     env:
       FORCE: ${{ inputs.force }}
       # Every secret whose value can surface in cli.js output: RPC and subgraph
-      # errors quote the keyed URL they failed on. Named once so that the check
-      # below and the Slack scrub cannot fall out of step — a secret missing
-      # from this list would be posted to Slack verbatim.
+      # errors quote the keyed URL they failed on. Named once for the check
+      # below and the Slack scrub, which sends no log at all if one of them has
+      # no value in its step, rather than post that one verbatim.
       KEYED_SECRETS: >-
         ALCHEMY_ETH_MAINNET_RPC ALCHEMY_ARB_ONE_RPC ALCHEMY_GNOSIS_RPC
         FILEBASE_TOKEN SUBGRAPH_KLEROS_DISPLAY_GNOSIS
@@ -90,21 +96,27 @@ jobs:
       # Decided here, once, and handed to cli.js — which would otherwise resolve
       # it from its own clock when it starts, and generate a different period
       # than this run was cleared for if the run crosses midnight on the 1st.
-      # Pinning it also means a re-run days later regenerates the period the
-      # original attempt was for, rather than whichever one its clock implies.
+      # It is the month before the run was created, which a re-run keeps (it
+      # gets a new start time, not a new creation time), so re-running a failed
+      # run days later regenerates the period it was for.
       - name: Resolve the period
         id: period
         env:
+          GH_TOKEN: ${{ github.token }}
           PERIOD_INPUT: ${{ inputs.period }}
         run: |
           if [ -n "$PERIOD_INPUT" ]; then
             period="$PERIOD_INPUT"
           else
-            # the day before the 1st of this month, i.e. the month just closed.
-            # `-1 month` would be wrong: on the 31st it lands on the same month.
-            period=$(date -u -d "$(date -u +%Y-%m-01) -1 day" +%Y-%m)
+            created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            # the month before the creation timestamp's YYYY-MM, by arithmetic
+            year=$((10#${created:0:4}))
+            month=$((10#${created:5:2} - 1))
+            if [ "$month" -eq 0 ]; then year=$((year - 1)); month=12; fi
+            period=$(printf '%04d-%02d' "$year" "$month")
           fi
-          if ! printf '%s' "$period" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])$'; then
+          # the whole value, which can't span lines into GITHUB_OUTPUT
+          if ! [[ "$period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
             echo "::error::period must look like YYYY-MM, got '$period'"
             exit 1
           fi
@@ -113,10 +125,12 @@ jobs:
 
       # cli.js's own re-run protection cannot see a period until the manual
       # kleros/court PR merges, leaving a days-wide window where a second run
-      # would regenerate it and post a second set of seeding links to Slack.
-      # The artifact below is uploaded as soon as a run has generated and pinned
-      # a period — even if a later step then fails — so its presence, rather
-      # than any run's status or start date, is what says the period is done.
+      # would regenerate it and post a second Slack message for it. The
+      # artifact below is uploaded as soon as a run has generated and pinned a
+      # period — even if a later step then fails — so its presence, rather than
+      # any run's status or start date, is what says the period is done. Only
+      # this repository's own runs count, not a fork's pull request, and not
+      # this run's: re-running it, say after its Slack message failed, goes on.
       #
       # What this is worth: MerkleRedeem.seedAllocations reverts on a week that
       # already has a root ("cannot rewrite merkle root"), and re-runs are
@@ -130,28 +144,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PERIOD: ${{ steps.period.outputs.period }}
         run: |
-          if ! prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=snapshots-$PERIOD" \
-            --jq '[.artifacts[] | select(.expired | not)] | first | .workflow_run.id // empty'); then
+          if ! prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=snapshots-$PERIOD" --jq '
+            [.artifacts[] | select(.expired | not)
+              | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+              | select(.workflow_run.id != ($ENV.GITHUB_RUN_ID | tonumber))]
+            | first | .workflow_run.id // empty'); then
             echo "::error::Could not check whether $PERIOD was already generated, so refusing to risk seeding it twice. Re-dispatch with force=true to skip this check."
             exit 1
           fi
           if [ -n "$prior" ]; then
+            # tells the Slack step this failure is the refusal, not the lookup failing
+            echo "prior=$prior" >> "$GITHUB_OUTPUT"
             echo "::error::$PERIOD was already generated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$prior — its drops may already be seeded. Re-dispatch with force=true to regenerate it."
             exit 1
           fi
 
-      # Installed and built the way snapshots-tests.yml does, which runs on every PR.
+      # Installed and built the way snapshots-tests.yml does, which runs on every PR, except that
+      # corepack is enabled on the Node setup-node installs: that job's yarn cache needs it enabled
+      # before, this job has no cache, and Node stops bundling corepack from version 25 on.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Enable corepack (yarn 4)
-        run: corepack enable
 
       # no dependency cache in a job that holds secrets
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
+
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
 
       # No install scripts: they are how most npm supply-chain attacks reach CI, and the run needs none
       # of them (its native dependencies ship prebuilt binaries for linux-x64; the self-test loads them).
@@ -161,8 +182,9 @@ jobs:
         run: yarn install --immutable
 
       # @kleros/merkle-tree's entry point is a gitignored build output, which yarn 4 doesn't build on
-      # install. Its `build` and `prepare` scripts can't run here (they call npm-run-all, a root
-      # dependency), and `main`, the file Node loads, is what build:commonjs makes.
+      # install. Its own `build` and `prepare` fail here (yarn's shell finds no file for `build`'s
+      # `build:*` glob, and `prepare` calls npm-run-all, a root dependency the workspace can't run),
+      # and `main`, the file Node loads, is what build:commonjs makes.
       - name: Build the merkle-tree workspace
         run: yarn workspace @kleros/merkle-tree run build:commonjs
 
@@ -188,14 +210,15 @@ jobs:
           node cli.js "${args[@]}" 2>&1 | tee run.log
 
       # Both this run's output and the marker the guard above reads, so it is
-      # uploaded right after the run, before any step that could fail: once
+      # uploaded right after the run, even if the run is cancelled then: once
       # cli.js has succeeded, the snapshots are pinned to IPFS and their seeding
-      # steps printed, and a later failure must not leave the period looking
-      # un-generated. Nothing is uploaded when cli.js failed, even after writing
-      # a file (an IPFS upload can fail between the two chains'), which is what
-      # lets that case be retried freely: a retry regenerates the same files.
+      # steps printed, and nothing after must leave the period looking
+      # un-generated. A run that succeeded without its files is wrong, so a
+      # missing file fails it. Nothing is uploaded when cli.js failed, even
+      # after writing a file (an IPFS upload can fail between the two chains'),
+      # which lets that case be retried freely: a retry makes the same files.
       - uses: actions/upload-artifact@v7
-        if: steps.generate.outcome == 'success'
+        if: always() && steps.generate.outcome == 'success'
         with:
           name: snapshots-${{ steps.period.outputs.period }}
           # .cache is a dotted path, which upload-artifact skips by default
@@ -205,9 +228,9 @@ jobs:
             snapshots/.cache/*snapshot-*.json
             snapshots/.cache/safe-*.json
           retention-days: 90
-          if-no-files-found: ignore
-          # a re-run of a failed attempt re-uploads the same name; without
-          # overwrite it would 409 and fail an otherwise successful attempt
+          if-no-files-found: error
+          # a re-run of this run re-uploads the same name; without overwrite it
+          # would 409 and fail an otherwise successful attempt
           overwrite: true
 
       # Everything cli.js reports, extracted once for both the step summary and
@@ -221,13 +244,13 @@ jobs:
       #
       # This runs after the snapshots are pinned, so it must not fail the job:
       # going red over a cosmetic change to cli.js's log format would invite a
-      # force re-dispatch and a second set of seeding links. Warn and fall back.
+      # force re-dispatch and a second Slack message. Warn and fall back.
       - name: Extract the run summary
         run: |
           sed -n '/^\[1\/4\]/,$p' snapshots/run.log | sed '/^Execution Steps/,$d' > snapshots/summary.txt
           if [ ! -s snapshots/summary.txt ]; then
             echo "::warning::The '[1/4]' marker is missing from the run output — cli.js's log format changed; update the sed here. Falling back to the tail of the log."
-            tail -n 40 snapshots/run.log > snapshots/summary.txt
+            sed '/^Execution Steps/,$d' snapshots/run.log | tail -n 40 > snapshots/summary.txt
           fi
           { echo '```'; cat snapshots/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -236,9 +259,11 @@ jobs:
       # mode with the longest time-to-notice.
       - name: Notify Slack
         if: always()
+        timeout-minutes: 5
         env:
           JOB_STATUS: ${{ job.status }}
-          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          GENERATED: ${{ steps.generate.outcome }}
+          PRIOR: ${{ steps.guard.outputs.prior }}
           PERIOD: ${{ steps.period.outputs.period }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           # only to scrub their values out of the message, see below
@@ -253,36 +278,47 @@ jobs:
             exit 0
           fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          period="${PERIOD:-the period}"
           if [ "$JOB_STATUS" = "success" ]; then
             summary=$(cat snapshots/summary.txt)
             text=$(printf ':white_check_mark: *PNK snapshots generated for %s* — <%s|full log and files>\n```%s```\n*Next:* cross-check the KIP-86 total against DeBank; a second person runs verify-snapshot.js on the IPFS files and the drops are seeded by the steps it prints; open the kleros/court PR — see "After the run" in snapshots/README.md.' \
-              "$PERIOD" "$run_url" "$summary")
-          elif [ "$GUARD_OUTCOME" = "failure" ]; then
-            # the run refused itself rather than post a second set of seeding
-            # links for a period that already has them — report it as the
-            # no-op it is, so nobody "fixes" it with a forced re-dispatch
-            text=$(printf ':no_entry: *PNK snapshot run for %s stopped — already generated* — <%s|details>\nNothing was regenerated and nothing needs doing. Force a re-dispatch only if the earlier run has to be redone.' \
-              "$PERIOD" "$run_url")
+              "$period" "$run_url" "$summary")
+          elif [ "$GENERATED" = "success" ]; then
+            # the snapshots are pinned and kept: a forced re-dispatch would only make them again
+            text=$(printf ':warning: *PNK snapshots generated for %s, but the run did not finish* — <%s|full log and files>\nThe snapshots are pinned and kept with the run: their IPFS URLs are in its log. Regenerate only if they have to be redone.' \
+              "$period" "$run_url")
+          elif [ -n "$PRIOR" ]; then
+            # the run refused itself rather than post a second Slack message for
+            # a period that already has one — report it as the no-op it is, so
+            # nobody "fixes" it with a forced re-dispatch
+            text=$(printf ':no_entry: *PNK snapshot run for %s stopped — already generated by <%s/%s/actions/runs/%s|this run>* — <%s|details>\nNothing was regenerated and nothing needs doing. Force a re-dispatch only if the earlier run has to be redone.' \
+              "$period" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PRIOR" "$run_url")
           elif [ "$JOB_STATUS" = "cancelled" ]; then
-            text=$(printf ':warning: *PNK snapshot run for %s was cancelled* — <%s|logs>\n%s has not been generated. If nobody cancelled it by hand, the job hit its runtime limit.' \
-              "$PERIOD" "$run_url" "$PERIOD")
+            text=$(printf ':warning: *PNK snapshot run for %s was cancelled* — <%s|logs>\n%s has not been generated.' \
+              "$period" "$run_url" "$period")
           else
             if [ -f snapshots/run.log ]; then
-              reason=$(tail -n 30 snapshots/run.log)
+              reason=$(sed '/^Execution Steps/,$d' snapshots/run.log | tail -n 30)
             else
               reason="The job failed before the snapshot run started — check the logs."
             fi
-            text=$(printf ':x: *PNK snapshot run for %s failed* — <%s|logs>\n```%s```' "$PERIOD" "$run_url" "$reason")
+            text=$(printf ':x: *PNK snapshot run for %s failed* — <%s|logs>\n```%s```' "$period" "$run_url" "$reason")
           fi
           # GitHub masks secrets in the Actions log but NOT in what curl sends
           # to Slack, and RPC error messages embed the keyed URL — scrub every
-          # secret value out of the message before it leaves the runner.
+          # secret value out of the message before it leaves the runner. One
+          # without a value here can't be scrubbed, so then no log goes out.
           for name in $KEYED_SECRETS; do
             value="${!name}"
-            if [ -n "$value" ]; then text="${text//"$value"/[$name]}"; fi
+            if [ -z "$value" ]; then
+              text=$(printf ':x: *PNK snapshot run for %s: %s has no value in the Slack step*, so this message carries no log — <%s|logs>' \
+                "$period" "$name" "$run_url")
+              break
+            fi
+            text="${text//"$value"/[$name]}"
           done
           jq -n --arg text "$text" '{text: $text}' \
-            | curl -sfS -X POST -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"
+            | curl -sfS --max-time 30 -X POST -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"
 
       # GitHub disables scheduled workflows in a PUBLIC repository after 60 days
       # with no repository activity, and this one has gone quiet for 120+ days
@@ -290,11 +326,18 @@ jobs:
       # GitHub does not document this call as resetting that clock, and once a
       # schedule is disabled it never runs this step to re-enable itself. The
       # dependable signal is a month with no Slack message at all — see
-      # "Automation" in snapshots/README.md.
+      # "Automation" in snapshots/README.md. A workflow someone disabled by hand
+      # stays disabled: runs still in progress would otherwise undo it.
       - name: Keep the schedule alive
         if: always()
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/monthly-snapshot.yml/enable" \
+          workflow="repos/$GITHUB_REPOSITORY/actions/workflows/monthly-snapshot.yml"
+          if [ "$(gh api "$workflow" --jq .state)" = "disabled_manually" ]; then
+            echo "The workflow was disabled by hand, so it stays disabled."
+            exit 0
+          fi
+          gh api --method PUT "$workflow/enable" \
             || echo "::warning::Could not re-enable the schedule — if the repo goes quiet for 60 days, GitHub will pause it"
