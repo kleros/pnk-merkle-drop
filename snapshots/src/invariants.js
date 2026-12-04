@@ -290,10 +290,58 @@ export async function assertPinnedBlock({ provider, chainId, blockTag, date }) {
 }
 
 const MERKLE_REDEEM_ABI = [
+  "function owner() view returns (address)",
   "function token() view returns (address)",
   "function weekMerkleRoots(uint256) view returns (bytes32)",
   "function verifyClaim(address, uint256, uint256, bytes32[]) view returns (bool)",
 ];
+
+const SAFE_ABI = [
+  "function VERSION() view returns (string)",
+  "function getThreshold() view returns (uint256)",
+  "function getOwners() view returns (address[])",
+  "function nonce() view returns (uint256)",
+];
+
+/**
+ * Checks who seeds a chain's drop: the MerkleRedeem's owner, as seedAllocations only takes a drop from its
+ * owner, has to be the `owner` in config.js. An account with no code seeds it on the seeding page; a Safe has
+ * its owners sign the seeding as a Safe transaction (see src/safe.js), which is only built for Safe 1.4.1, the
+ * version the treasury Safe runs and its transaction hashes were checked against.
+ *
+ * @returns {Promise<{ kind: "account" } | { kind: "safe", threshold: number, owners: string[], nonce: number }>}
+ *   For a Safe, its owners, how many of them sign, and the nonce of its next transaction.
+ */
+export async function assertSeeder({ provider, chainId, merkleRedeem, owner }) {
+  const current = await retry(() => new Contract(merkleRedeem, MERKLE_REDEEM_ABI, provider).owner());
+  check(
+    current.toLowerCase() === owner.toLowerCase(),
+    `Chain ${chainId}: MerkleRedeem ${merkleRedeem} is owned by ${current}, not by ${owner}, the owner in config.js`
+  );
+  if ((await retry(() => provider.getCode(owner))) === "0x") return { kind: "account" };
+  const safe = new Contract(owner, SAFE_ABI, provider);
+  let version;
+  let failure;
+  try {
+    version = await retry(() => safe.VERSION());
+  } catch (error) {
+    // a contract that isn't a Safe can't answer, but neither can an RPC that keeps failing: say which it was
+    failure = error;
+  }
+  check(
+    version === "1.4.1",
+    `Chain ${chainId}: the MerkleRedeem's owner ${owner} has code, but ` +
+      (failure
+        ? `VERSION() failed (${failure.reason ?? failure.message}): it isn't a Safe, or the RPC failed`
+        : `its VERSION() is ${version}, while the seeding is only built for Safe 1.4.1`)
+  );
+  const [threshold, owners, nonce] = await Promise.all([
+    retry(() => safe.getThreshold()),
+    retry(() => safe.getOwners()),
+    retry(() => safe.nonce()),
+  ]);
+  return { kind: "safe", threshold: threshold.toNumber(), owners, nonce: nonce.toNumber() };
+}
 
 // MerkleRedeem's storage slot for weekMerkleRoots: Ownable's _owner takes slot 0 and token slot 1, as
 // the storageLayout in contracts/deployments shows.

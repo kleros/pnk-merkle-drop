@@ -11,7 +11,8 @@
  * it also checks that they split one reward. Once everything has passed, it prints the execution steps
  * cli.js prints, bridging included, for each period with a week left to seed: each seeding's link to the
  * page `node sign.js` serves, and the transaction the way the hardware wallet will show it, to hold against
- * the device when signing.
+ * the device when signing. When a Safe owns the MerkleRedeems, it writes the Safe's Transaction Builder batch
+ * files next to the snapshot files instead, and prints the hashes its owners' devices have to show.
  *
  * It doesn't repeat the run's reward, supply or KIP-86 checks, and it takes the stakes and the adjusted
  * supply from the files, so a file that is wrong but consistent with itself passes, whether its inputs
@@ -20,7 +21,7 @@
  */
 import dotenv from "dotenv";
 import { BigNumber, getDefaultProvider } from "ethers";
-import { readFileSync } from "fs";
+import { readFileSync, writeFileSync } from "fs";
 import { basename } from "path";
 import { CHAINS, KIP_86_EXCLUDED_ADDRESSES } from "./src/config.js";
 import { fetchSnapshotsIndex, snapshotFilename } from "./src/helpers/published-snapshots.js";
@@ -29,10 +30,11 @@ import {
   assertClaimableOnChain,
   assertDropSplit,
   assertPinnedBlock,
+  assertSeeder,
   assertSeedingWeek,
   assertSnapshotIntegrity,
 } from "./src/invariants.js";
-import { executionSteps } from "./src/seeding.js";
+import { executionSteps, seedingFiles } from "./src/seeding.js";
 
 dotenv.config();
 
@@ -106,7 +108,19 @@ const main = async () => {
       snapshot,
     });
     console.log(`  ✓ the deployed MerkleRedeem ${chain.merkleRedeem} accepts every claim as week ${week}`);
-    verified.push({ chain, period, snapshot, week, root, status, file });
+    const seeder = await assertSeeder({
+      provider,
+      chainId: chain.chainId,
+      merkleRedeem: chain.merkleRedeem,
+      owner: chain.owner,
+    });
+    console.log(
+      `  ✓ its owner is ${chain.owner}, as in config.js, ` +
+        (seeder.kind === "safe"
+          ? `a Safe whose ${seeder.threshold} of ${seeder.owners.length} owners sign, at its nonce ${seeder.nonce}`
+          : "an account")
+    );
+    verified.push({ chain, period, snapshot, week, root, status, file, seeder });
   }
 
   // Both chains' files of one period have to split a single reward, of which each holds its share.
@@ -149,21 +163,27 @@ const main = async () => {
   for (const period of new Set(verified.map(({ period }) => period))) {
     const seedings = verified
       .filter((v) => v.period === period)
-      .map(({ chain, snapshot, week, root, status, file }) => ({
+      .map(({ chain, snapshot, week, root, status, file, seeder }) => ({
         ...chain,
         week,
         root,
         amount: BigNumber.from(snapshot.droppedAmount),
         status,
         file,
+        seeder,
       }));
     if (seedings.every(({ status }) => status === "seeded")) continue;
+    const steps = executionSteps(seedings, { period });
+    // a Safe's batch files, next to the snapshot files they seed
+    for (const { path, contents } of seedingFiles(seedings, { period })) writeFileSync(path, contents);
     console.log(`\nAll checks passed. ${period}:`);
-    for (const line of executionSteps(seedings)) console.log(line);
+    for (const line of steps) console.log(line);
   }
 };
 
 main().catch((error) => {
-  console.error(`\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}`);
-  process.exit(1);
+  // exits once the message is written: Node writes to a pipe asynchronously on Linux and macOS (see cli.js)
+  process.exitCode = 1;
+  const message = `\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}\n`;
+  process.stderr.write(message, () => process.exit());
 });

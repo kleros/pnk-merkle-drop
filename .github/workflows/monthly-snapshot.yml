@@ -1,0 +1,163 @@
+name: Monthly Snapshot
+# so each run is identifiable by its period in the Actions run list
+run-name: Monthly Snapshot ${{ inputs.period }}
+
+# Generates the monthly PNK airdrop snapshots (see snapshots/README.md) and pins them
+# to IPFS via Filebase, from master's code and the repository's secrets rather than
+# from someone's machine. Someone dispatches it once a period is over, as they then
+# take it from there: the run's summary has the KIP-86 figures, the reward and the
+# IPFS URLs; verifying, seeding and the kleros/court PR stay manual (see "After the
+# run" in snapshots/README.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Period to generate, as YYYY-MM — the month just closed, usually"
+        required: true
+        type: string
+      lastamount:
+        description: "Total dropped last period, in wei — bypasses the snapshots.json lookup (see snapshots/README.md)"
+        required: false
+        type: string
+      force:
+        description: "Regenerate even if the published index already lists the period"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    # never on a fork
+    if: github.repository == 'kleros/pnk-merkle-drop'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # An explicit `shell: bash` makes GitHub run steps with `-o pipefail`
+        # (the implicit default shell does not) — without it, `node cli.js |
+        # tee` would report tee's exit code and a failed run would go green.
+        shell: bash
+    steps:
+      # What a run publishes is made by master's reviewed code, so a dispatch from another branch or a tag
+      # fails here and says why, where a job-level condition would skip the job without a word. It doesn't
+      # keep the secrets from other branches: repository secrets reach every branch's workflows.
+      - name: Check the branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Dispatch the workflow from master, not $GITHUB_REF"
+            exit 1
+          fi
+
+      # The secrets are given only to the steps that use them, as in snapshots-tests.yml, not to the
+      # dependency install, which runs third-party code (yarn packs the git dependencies from source).
+      - name: Check required secrets
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
+        run: |
+          missing=()
+          for name in ALCHEMY_ETH_MAINNET_RPC ALCHEMY_ARB_ONE_RPC ALCHEMY_GNOSIS_RPC FILEBASE_TOKEN SUBGRAPH_KLEROS_DISPLAY_GNOSIS; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing repository secrets: ${missing[*]} — see snapshots/.env.example"
+            exit 1
+          fi
+
+      # Installed and built the way snapshots-tests.yml does, which runs on every PR, except that
+      # corepack is enabled on the Node setup-node installs: that job's yarn cache needs it enabled
+      # before, this job has no cache, and Node stops bundling corepack from version 25 on.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # no dependency cache in a job that holds secrets
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+
+      # No install scripts: they are how most npm supply-chain attacks reach CI, and the run needs none
+      # of them (its native dependencies ship prebuilt binaries for linux-x64; the self-test loads them).
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_SCRIPTS: "false"
+        run: yarn install --immutable
+
+      # @kleros/merkle-tree's entry point is a gitignored build output, which yarn 4 doesn't build on
+      # install. Its own `build` and `prepare` fail here (yarn's shell finds no file for `build`'s
+      # `build:*` glob, and `prepare` calls npm-run-all, a root dependency the workspace can't run),
+      # and `main`, the file Node loads, is what build:commonjs makes.
+      - name: Build the merkle-tree workspace
+        run: yarn workspace @kleros/merkle-tree run build:commonjs
+
+      # The live suite comes first, as in a local run (see "Usage" in snapshots/README.md): it checks the
+      # two things the run can't check itself, that no KIP-86 source has gone missing from the configuration
+      # and that the RPCs still answer the eth_call state overrides the run's checks rely on.
+      - name: Run the live tests
+        working-directory: snapshots
+        timeout-minutes: 15
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+        run: yarn test:live
+
+      # cli.js checks the period itself (the format, that it is over, that the published index doesn't
+      # list it already unless forced) before it reads anything, and stops before publishing on any
+      # check that fails (see "Safety checks" in snapshots/README.md).
+      - name: Generate the snapshots
+        id: generate
+        working-directory: snapshots
+        timeout-minutes: 330
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          # The mainnet subgraph is served from the public studio URL (same value
+          # as .env.example); only the Gnosis one embeds a The Graph API key.
+          SUBGRAPH_KLEROS_DISPLAY_MAINNET: https://api.studio.thegraph.com/query/61738/kleros-display-mainnet/version/latest
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
+          PERIOD: ${{ inputs.period }}
+          LASTAMOUNT: ${{ inputs.lastamount }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=("--period=$PERIOD")
+          if [ -n "$LASTAMOUNT" ]; then args+=("--lastamount=$LASTAMOUNT"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force"); fi
+          node cli.js "${args[@]}" 2>&1 | tee run.log
+
+      # The files the run wrote: the snapshots it pinned, and the Transaction Builder batches when a Safe
+      # seeds them. cli.js only succeeds once it has written them all, so finding none fails the run.
+      - uses: actions/upload-artifact@v7
+        if: steps.generate.outcome == 'success'
+        with:
+          name: snapshots-${{ inputs.period }}
+          # .cache is a dotted path, which upload-artifact skips by default
+          include-hidden-files: true
+          path: |
+            snapshots/.cache/*snapshot-*.json
+            snapshots/.cache/safe-*.json
+          retention-days: 90
+          if-no-files-found: error
+
+      # What cli.js reports, on the run's page, from [1/4] so that the KIP-86 total the operator
+      # cross-checks against DeBank comes with the reward and the IPFS URLs. It stops before the
+      # execution steps: they are signed from what verify-snapshot.js prints on a second person's
+      # machine, not from these (see "Signing" in snapshots/README.md), and they stay in the log.
+      - name: Summarize the run
+        if: always() && steps.generate.outcome != 'skipped'
+        run: |
+          summary=$(sed -n '/^\[1\/4\]/,$p' snapshots/run.log | sed '/^Execution Steps/,$d')
+          # a run that stopped before [1/4] shows how it ended instead
+          if [ -z "$summary" ]; then summary=$(tail -n 30 snapshots/run.log); fi
+          printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"

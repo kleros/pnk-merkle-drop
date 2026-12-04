@@ -8,6 +8,7 @@ import {
   assertDropSplit,
   assertPinnedBlock,
   assertReward,
+  assertSeeder,
   assertSeedingWeek,
   assertSnapshotIntegrity,
   assertStakesAsPublished,
@@ -15,7 +16,8 @@ import {
   scheduledTarget,
   verifyMerkleProof,
 } from "../src/invariants.js";
-import { FakeChain, Revert } from "./support/fake-chain.js";
+import { periodDates } from "../src/period.js";
+import { FakeChain, Revert, RpcFailure, withoutRetryDelays } from "./support/fake-chain.js";
 import { buildSnapshot } from "./support/snapshot.js";
 
 const wei = (value) => BigNumber.from(value);
@@ -241,11 +243,11 @@ describe("reward", () => {
   });
 
   it("agrees with the floating-point target the run computes, for every period", () => {
-    // what getDatesAndPeriod in cli.js computes, so the check can't stop a correct run in some later month
+    // the target the run takes from periodDates, so the check can't stop a correct run in some later month
+    const later = new Date(Date.UTC(2100, 0, 1));
     for (let periods = 0; periods < 300; periods++) {
-      const floating = Math.floor(Math.min(33 + 0.2 * periods, 50) * 1e7);
       const period = new Date(Date.UTC(2025, 8 + periods, 1)).toISOString().slice(0, 7);
-      assert.equal(scheduledTarget(period).toNumber(), floating, period);
+      assert.equal(scheduledTarget(period).toString(), periodDates(period, later).target.toString(), period);
     }
   });
 });
@@ -383,6 +385,68 @@ describe("seeding", () => {
 
   it("stops when MerkleRedeem distributes another token", async () => {
     await assert.rejects(seeding(merkleRedeem({ 66: rootB }, CHAINS[1].token)), violates(/distributes/));
+  });
+});
+
+describe("seeder", () => {
+  const [mainnet] = CHAINS;
+  const SAFE = "0x86eAD908FB5d6F900ff109C9e26f79300f99271A";
+  const owners = [mainnet.owner, "0x0C120205a493ea0BBD71256073298ED2Ba629338"];
+  // the chain's MerkleRedeem, owned by `owner`, and the contract at `owner` if `safe` gives its functions
+  const chainWith = (owner, safe) => {
+    const chain = new FakeChain();
+    chain.contract(mainnet.merkleRedeem, ["function owner() view returns (address)"], { owner: () => owner });
+    if (safe) {
+      chain.contract(
+        owner,
+        [
+          "function VERSION() view returns (string)",
+          "function getThreshold() view returns (uint256)",
+          "function getOwners() view returns (address[])",
+          "function nonce() view returns (uint256)",
+        ],
+        safe
+      );
+    }
+    return chain;
+  };
+  const seeder = (provider, owner) => assertSeeder({ provider, chainId: 1, merkleRedeem: mainnet.merkleRedeem, owner });
+  const safe141 = { VERSION: () => "1.4.1", getThreshold: () => 2, getOwners: () => owners, nonce: () => 110 };
+
+  it("is the owner in config.js: an account without code, which seeds on the seeding page", async () => {
+    assert.deepEqual(await seeder(chainWith(mainnet.owner), mainnet.owner), { kind: "account" });
+  });
+
+  it("is a Safe 1.4.1 when the owner is one, with its owners, how many sign, and its next nonce", async () => {
+    assert.deepEqual(await seeder(chainWith(SAFE, safe141), SAFE), { kind: "safe", threshold: 2, owners, nonce: 110 });
+  });
+
+  it("stops on a MerkleRedeem owned by anyone but the owner in config.js", async () => {
+    await assert.rejects(
+      seeder(chainWith(SAFE, safe141), mainnet.owner),
+      violates(new RegExp(`is owned by ${SAFE}, not by ${mainnet.owner}, the owner in config.js`))
+    );
+  });
+
+  it("stops on an owner with code that isn't a Safe 1.4.1, or whose version the RPC doesn't give", async () => {
+    await assert.rejects(
+      seeder(chainWith(SAFE, { ...safe141, VERSION: () => "1.3.0" }), SAFE),
+      violates(/its VERSION\(\) is 1\.3\.0, while the seeding is only built for Safe 1\.4\.1/)
+    );
+    await withoutRetryDelays(async () => {
+      // a contract without VERSION() reverts, and an RPC that keeps failing fails too: the message names both
+      await assert.rejects(
+        seeder(chainWith(SAFE, { nonce: () => 3 }), SAFE),
+        violates(/VERSION\(\) failed \(.+\): it isn't a Safe, or the RPC failed/)
+      );
+      const failing = () => {
+        throw new RpcFailure("429 Too Many Requests");
+      };
+      await assert.rejects(
+        seeder(chainWith(SAFE, { ...safe141, VERSION: failing }), SAFE),
+        violates(/VERSION\(\) failed \(429 Too Many Requests\): it isn't a Safe, or the RPC failed/)
+      );
+    });
   });
 });
 

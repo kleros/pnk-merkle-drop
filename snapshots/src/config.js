@@ -4,6 +4,8 @@ import { BigNumber } from "ethers";
 // basis points of 9 zeroes (they must add up to 1000000000), and `merkleRedeem` is the contract the
 // chain's drop is seeded into, which distributes `token`. `owner` is the account that owns it and
 // seeds it: the seeding page (src/signer) sends from it, and refuses to send from any other account.
+// When `owner` is a Safe, the run writes the seedings as transactions for its owners to sign instead
+// (see src/safe.js). The run stops if the contract has another owner.
 // The providers are built from `rpcEnvVar` by cli.js.
 export const CHAINS = [
   {

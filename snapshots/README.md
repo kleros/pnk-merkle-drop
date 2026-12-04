@@ -4,8 +4,17 @@ This utility generates the monthly snapshots for the PNK airdrop — one per cha
 juror's claimable amount as a merkle tree — pins them to IPFS, and prints the transactions that
 seed the drops on-chain.
 
+The run can be started from GitHub: once a period is over, someone dispatches the
+[Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) with it, and the run's page
+shows the results (supply and KIP-86 figures, reward, IPFS URLs) and keeps the files it wrote. The
+credentials come from the repository's Actions secrets: the [.env.example](.env.example) names
+except `SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose public URL is set in the workflow itself. Everything
+under [After the run](#after-the-run) stays manual, starting from the IPFS URLs on the run's page.
+Running locally as described below still works and shares nothing with the workflow except the
+secrets' values. See [Automation](#automation).
+
 Jurors claim against the snapshots listed in
-[kleros/court's `snapshots.json`](https://github.com/kleros/court/blob/master/public/snapshots.json),
+[kleros/court's `snapshots.json`](https://github.com/kleros/court/blob/master/src/assets/snapshots.json),
 which the Court frontend serves at
 [`https://court.kleros.io/snapshots.json`](https://court.kleros.io/snapshots.json) — a run is not
 live until that file lists its IPFS URLs (see [After the run](#after-the-run)).
@@ -39,23 +48,27 @@ yarn test:live   # about 20 seconds, see below
 node cli.js
 ```
 
-That is the whole thing — no arguments needed. The period is derived from the calendar (running
-any time during August, in UTC, generates the July drop), the amount to compound on is read back
-from the previous period's published snapshots, and the reward formula does the rest. The output
-ends with the IPFS URLs and the seeding steps covered in [After the run](#after-the-run).
-Along the way the run checks itself, and stops rather than publish a drop that can't be right — see
-[Safety checks](#safety-checks). `yarn test:live` comes first because the run can't check two things
-itself: that no KIP-86 source has gone missing from the configuration, and that the RPCs still support
-the `eth_call` state overrides its checks rely on.
+That is the whole thing — no arguments needed. The period defaults to the calendar month before
+the run (running any time during August, in UTC, generates the July drop), the amount to compound
+on is read back from the previous period's published snapshots, and the reward formula does the
+rest. The output ends with the IPFS URLs and the seeding steps covered in
+[After the run](#after-the-run). Along the way the run checks itself, and stops rather than publish
+a drop that can't be right — see [Safety checks](#safety-checks). `yarn test:live` comes first
+because the run can't check two things itself: that no KIP-86 source has gone missing from the
+configuration, and that the RPCs still support the `eth_call` state overrides its checks rely on.
 
 The only flags are the escape hatches explained in the sections below:
 
 ```
-Usage: cli.js [--lastamount={n}] [--force]
+Usage: cli.js [--period={YYYY-MM}] [--lastamount={n}] [--force]
 
 Options:
   --help        Show help                                              [boolean]
   --version     Show version number                                    [boolean]
+  --period      The period to generate, as YYYY-MM. Defaults to the calendar
+                month before the run, resolved when it starts. Pass it to
+                regenerate an older period. The monthly workflow passes the
+                one it was dispatched with.                             [string]
   --lastamount  The amount of tokens, in wei, that were distributed in the
                 last period. Defaults to the sum read back from all of the
                 last period's published snapshots.                      [string]
@@ -65,9 +78,10 @@ Options:
                                                       [boolean] [default: false]
 ```
 
-The first run takes a long time: it has to download the metadata of every block that ever emitted
-a `StakeSet` event (see [Implementation Details](#implementation-details)). Later runs reuse the
-local `.cache` directory and are much faster.
+`--period` pins the period instead of taking it from the calendar when the run starts: to
+regenerate an older one, or to run the one the [workflow](#automation) was dispatched with, so that
+re-running one of its runs generates the same period, even in a later month. It refuses a period
+that has not finished yet, or one before the September 2025 anchor the reward schedule counts from.
 
 ## The reward formula
 
@@ -113,9 +127,9 @@ cannot go missing from the total. That sum is exactly what the jurors were able 
 assumption is made about how the drop was split between chains.
 
 This means the previous period must already be listed in
-[kleros/court](https://github.com/kleros/court/blob/master/public/snapshots.json) **for every chain**
-— a missing one would understate the total, so the run aborts with an explicit error instead. To
-bypass the lookup (e.g. the PR is not merged yet), pass the total explicitly:
+[kleros/court](https://github.com/kleros/court/blob/master/src/assets/snapshots.json) **for every
+chain** — a missing one would understate the total, so the run aborts with an explicit error
+instead. To bypass the lookup (e.g. the PR is not merged yet), pass the total explicitly:
 
 ```sh
 node cli.js --lastamount=4548884914717575249957358
@@ -126,13 +140,14 @@ so with `--lastamount` the run doesn't check the stake, and says so.
 
 ## Re-run protection
 
-A run only decides _when_ it happens — the period it generates is derived from the calendar, so
-accidentally running twice in the same month regenerates a period that has already been published
-and seeded on-chain. Every chain read is pinned to the period's last block, and a run aborts rather
-than use a subgraph that hasn't indexed past the period, so the amounts come out the same — but the
-drop would still end up seeded twice.
-To catch this, the run aborts if the index already lists a snapshot of the period it is about to
-generate, for any chain. To bypass the check (e.g. redoing a bad run on purpose):
+A run only decides _when_ it happens — unless `--period` pins it, the period it generates is derived
+from the calendar, so accidentally running twice in the same month regenerates a period that has
+already been published and seeded on-chain. Every chain read is pinned to the period's last block,
+and a run aborts rather than use a subgraph that hasn't indexed past the period, so the files come
+out the same, for the same week: once that week holds its root there is nothing left to sign, and
+`seedAllocations` refuses a week that has a root anyway. Rather than publish the period again, the
+run aborts if the index already lists a snapshot of the period it is about to generate, for any
+chain. To bypass the check (e.g. redoing a bad run on purpose):
 
 ```sh
 node cli.js --force
@@ -155,11 +170,37 @@ The run ends with everything needed to make the drop claimable:
    the page `node sign.js` serves, which has the browser wallet sign it, followed by what the
    owner's Trezor One should show. The owner has to hold the month's PNK (Mainnet) and, once bridged
    and wrapped, stPNK (Gnosis), and its allowances for the merkle drop contracts must already be in
-   place.
+   place. Once the merkle drop contracts are owned by a Safe, its owners seed them instead, with
+   one Safe transaction per chain and nothing to bridge each month: see
+   [Seeding from a Safe](#seeding-from-a-safe).
 2. **Open a PR to [kleros/court](https://github.com/kleros/court)** adding the printed IPFS URLs
-   to `public/snapshots.json`. Jurors cannot claim until it is merged — and neither the automatic
-   `--lastamount` lookup nor the re-run protection can see the period until then, so don't leave
-   it for later.
+   to `src/assets/snapshots.json` — the source of truth. (`public/snapshots.json`, which the
+   frontend serves and this tool reads back, is generated from it by `scripts/emit-snapshots.js`
+   and is not in version control, so editing it directly does nothing.) Jurors cannot claim until
+   the PR is merged — and neither the automatic `--lastamount` lookup nor the re-run protection
+   can see the period until then, so don't leave it for later.
+
+## Automation
+
+The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `yarn test:live` and
+then `cli.js`, as a local run does, with master's code and the repository's secrets, when someone
+dispatches it from master (Actions → Monthly Snapshot → Run workflow) with the period, usually the
+month that just closed; `lastamount` and `force` are the escape hatches above. The run's page shows
+what `cli.js` reported from `[1/4]` on, KIP-86 figures, reward and IPFS URLs included, and keeps the
+snapshot files, and a Safe's batch files, for 90 days. It leaves out the execution steps, which stay
+in the log: they are signed from what `verify-snapshot.js` prints on a second person's machine (see
+[Signing](#signing)). Seeding and the kleros/court PR above stay manual.
+
+It has no schedule, on purpose: the run is the first of the steps someone takes that day anyway,
+and a schedule fails silently. GitHub disables a public repository's scheduled workflows after 60
+days without activity, which this one regularly goes, and says it can drop a scheduled run. A late
+run loses nothing, since every chain read is pinned to the period's last block. Periods still go in
+order: a run reads the previous period's published snapshots, and stops unless the previous week is
+seeded.
+
+Re-running is safe: a second run of the same period produces identical files, identical CIDs and
+identical merkle roots, and `MerkleRedeem.seedAllocations` reverts outright on a week that already
+has a root. Once the index lists the period, a run refuses it unless dispatched with `force`.
 
 ## Safety checks
 
@@ -186,8 +227,9 @@ computed can't be right:
   that the contract's own MerkleProof accepts, under a root that commits to exactly those claims;
   and the chains' drops split the reward. Then on-chain: the previous week is seeded and this one
   isn't (or already holds this exact root), the chain's MerkleRedeem distributes the chain's token,
-  and the deployed MerkleRedeem accepts every claim, through an `eth_call` that writes the root into
-  the week's storage slot.
+  the deployed MerkleRedeem accepts every claim, through an `eth_call` that writes the root into
+  the week's storage slot, and its owner is the `owner` in `config.js`, an account or a Safe 1.4.1
+  (see [Seeding from a Safe](#seeding-from-a-safe)).
 
 The checks are in [`src/invariants.js`](src/invariants.js). What none of them can catch is a new
 kind of Cooperative position the run doesn't look for at all (the DeBank cross-check is still the
@@ -215,10 +257,12 @@ It takes the week a file would be seeded as from [`snapshots.json`](https://cour
 (the position the file has, or will be appended at) and needs the RPC URLs in `.env`. To check what
 was pinned to IPFS rather than a local copy, download it first under its own name, e.g.
 `curl -o snapshot-2026-09.json https://cdn.kleros.link/ipfs/<cid>/snapshot-2026-09.json`. Once every
-check has passed, it prints the execution steps `cli.js` prints, bridging included, for the weeks
-that aren't seeded yet: each seeding's link to the seeding page, and the transaction the way the
-hardware wallet will show it. Given only one chain's file, it says it couldn't check the split
-between the chains, and it refuses two files of the same chain and period.
+check has passed, it prints the execution steps `cli.js` prints, for the weeks that aren't seeded
+yet: each seeding's link to the seeding page and the transaction the way the hardware wallet will
+show it, or, when a Safe seeds them, each Safe transaction's batch file, which it writes next to the
+snapshot file, and the transaction's data and hashes. Given only one chain's file, it says it
+couldn't check the split between the chains, and prints that chain's steps only. It refuses two
+files of the same chain and period.
 
 ### Signing
 
@@ -274,6 +318,75 @@ and the device, and a file edited after the run. It can't catch a file that is w
 but consistent with itself: the second person checks that the files are what gets signed, not that
 the drop is right.
 
+### Seeding from a Safe
+
+Once a Safe owns both merkle drop contracts, its owners seed the drops themselves, and the month's PNK
+never leaves the Safe for anyone's account. The run and `verify-snapshot.js` read each MerkleRedeem's
+`owner()`, and stop unless it is the `owner` in `src/config.js`. When that owner is a Safe (1.4.1, the
+version its transaction hashes are computed for), they write the Safe transaction that seeds each
+chain next to its snapshot file, as a batch file for Safe{Wallet}'s Transaction Builder,
+`safe-ethereum-<period>.json` and `safe-gnosis-<period>.json`, and print what it does. Each is a
+single call, `seedAllocations` of the chain's week, root and amount on its MerkleRedeem, which
+Safe{Wallet} sends as it is, with no MultiSend around it. The call takes the drop from the Safe, which
+has to hold it, PNK on Ethereum and stPNK on Gnosis, and to have approved the MerkleRedeem to take it:
+the steps start with how much. The two chains don't wait on each other.
+
+An owner opens the Safe's Transaction Builder from the printed link, drags in the chain's batch file,
+then Create batch and Send batch. Each owner checks the call Safe{Wallet} shows against a second
+person's `verify-snapshot.js` output, as in [Signing](#signing), and signs only if Safe{Wallet} shows the
+safeTxHash it prints and their device the domain hash and message hash. A device that shows the
+transaction's fields instead has to show the MerkleRedeem as `to`, no value, the printed data,
+operation 0, gas and refund fields of 0, and the nonce. Safe{Wallet} offers the owner whose signature
+completes the threshold to execute the transaction at once, which approves it through the transaction
+that executes it, whose screen shows none of these hashes: that owner chooses "No, later" and signs,
+and once the transaction has its signatures, any owner executes it. The hashes are for the Safe's next
+nonce: if Safe{Wallet} gives the transaction a later one, transactions are queued before it, and
+`verify-snapshot.js` is run again once they are executed, for that nonce's hashes. A seeding reverts
+(`GS013`) without using up the nonce while the Safe doesn't hold the amount or hasn't approved it, and
+can be executed again once it does.
+
+**Handing the drops to a Safe** is a one-time setup, not done yet, best rehearsed on forks of both
+chains first. The Safe is prepared first, so that it can seed as soon as it owns the contracts:
+
+1. Check, on each chain, that the Safe's address holds a Safe 1.4.1 with the owners and threshold
+   expected (Safe{Wallet} shows them): an address can be a Safe on both chains with different owners.
+2. From the Safe, on each chain, call the token's `approve` with the chain's MerkleRedeem as spender:
+   PNK's (`0x93ED3FBe21207Ec2E8f2d3c3de6e058Cb73Bc04d`) on Ethereum, stPNK's
+   (`0xcb3231aBA3b451343e0Fddfc45883c842f223846`) on Gnosis. The signers check the token and the
+   spender against `token` and `merkleRedeem` in `src/config.js`, since an approval lets the spender
+   take the Safe's tokens up to its amount. The amount is the team's choice: the largest there is
+   (2^256 − 1), once and for all, or a budget of a few months' drops, approved again when a month's
+   pre-req asks for more than is left, which also caps what one wrong seeding could take. Only the
+   Safe's own seedings can spend it: `seedAllocations` is the MerkleRedeem's only call that takes
+   tokens from anyone, only the owner can make it, and it takes them from its caller. Both
+   MerkleRedeems are plain contracts, with no proxy that could upgrade them into anything else.
+3. Give the Safe on Gnosis stPNK for the coming months, and top it up when a month's pre-req asks for
+   more than it holds: Gnosis's share was about 306,000 PNK in November 2026, so a year is about 3.7M.
+   On Ethereum, the Safe approves the
+   [OmniBridge](https://etherscan.io/address/0x88ad09518695c6c3712AC10a214bE5109a655671) for exactly
+   the amount, as it is an upgradeable proxy that shouldn't be left an allowance, then calls its
+   `relayTokens(0x93ED3FBe21207Ec2E8f2d3c3de6e058Cb73Bc04d, <Safe>, amount)`, whose receiver the
+   signers check is the Safe itself: the xPNK goes to whatever address is there. Once the bridge has
+   delivered it, the Safe calls the
+   [xPNK](https://gnosisscan.io/address/0x37b60f4E9A31A64cCc0024dce7D0fD07eAA0F7B3)'s `approve` with
+   stPNK as spender, for the amount, then stPNK's `deposit(amount)`. The Safe is a KIP-86 address and
+   stPNK counts as PNK, so where its PNK sits doesn't change the supply, except while it is being
+   bridged: the OmniBridge isn't excluded, so PNK still on its way when a period ends would count in
+   that period's supply. Don't bridge near the end of a month.
+4. From the current owner, the account on the Trezor One, call `transferOwnership(<Safe>)` on both
+   MerkleRedeems. `sign.js` only sends seedings: use the browser wallet that holds the account, on the
+   Write contract tab of each MerkleRedeem's verified source on Blockscout, for example. The transfer
+   takes effect at once and only the new owner can undo it, so a wrong address loses the contract for
+   good. On the device, "Send message to" is the MerkleRedeem, and the data is 36 bytes on 2 pages:
+   `F2FDE38B`, 12 zero bytes, then the Safe's 20 bytes. Firmware before 1.14.1 shows only the first
+   page, with only the address's first 8 bytes: update it first.
+5. Set `owner` in `src/config.js` to the Safe, on both chains.
+
+Between steps 4 and 5, while the owner on-chain and the one in `config.js` differ, runs stop before
+publishing anything, as they do while a Safe owns one MerkleRedeem and an account the other. Whoever
+owns a MerkleRedeem can seed a root that pays out everything still unclaimed in it: with a Safe, that
+takes its threshold of owners rather than one key.
+
 ## Tests
 
 ```sh
@@ -288,6 +401,8 @@ yarn test:live   # reads the chains through the RPC URLs in .env, about 20 secon
   is refused while the subgraph lags behind the period or reports indexing errors.
 - `test/stake-averaging.test.js`, `test/reward.test.js` and `test/merkle.test.js` pin the averaging,
   the formula and the merkle tree, the last one against the contract's own leaf and proof rules.
+  `test/period.test.js` pins the period a run generates, by default and with `--period`, and the
+  weeks and target it derives from it.
 - `test/config.test.js` pins `KIP_86_EXCLUDED_ADDRESSES` to the list in the KIP. Changing it takes a
   KIP, and means changing the test too, citing it.
 - `test/kip86-helpers.test.js` runs the exclusion helpers against fake contracts that only answer at
@@ -304,14 +419,25 @@ yarn test:live   # reads the chains through the RPC URLs in .env, about 20 secon
   checks that the server answers only requests addressed to 127.0.0.1 or localhost, and that
   `sign.js` listens on 127.0.0.1. `test/redact.test.js` checks that errors print without
   the API keys, and `test/self-test.test.js` that none of them reaches the suite.
+- `test/safe.test.js` holds a Safe's batch files to the Transaction Builder's own checksum test
+  vector, and its hashes to the treasury Safe's transaction 109 on Ethereum, as the Safe recorded
+  it. It pins the November 2026 seedings' transactions and hashes, which on forks of both chains,
+  with the merkle drop contracts handed to that Safe, seeded that period's roots through it.
 - `test/live` reads the September 2026 exclusions at that period's blocks, where they can't change
   any more. It reads them from every source that held PNK at those blocks, so dropping one of those
   from the configuration fails it; a contract that held none can still be dropped unnoticed. It also
   checks the August 2026 claims against the deployed MerkleRedeem contracts, on their own week and
   through the state override on a week that will never be seeded, and that the contracts are still
-  owned by the account the seedings are signed from.
+  owned by the `owner` in `config.js`.
 
 ## Implementation Details
+
+**Note:** this section describes how stakes were originally collected, and the `.cache` leveldb it
+introduced. The current run (`src/create-snapshot-from-block-limits.js`) needs no event timestamps:
+it finds the period's first and last blocks with a handful of binary-searched block lookups, none of
+them cached, reads the stake events between them from the stake subgraphs, and weights each stake by
+the blocks it lasted. The leveldb is left over from `src/create-snapshot.js`, which nothing imports
+any more, so a fresh checkout is not meaningfully slower than a warm one.
 
 The algorithm to generate the average stakes for the period requires the events being associated with a timestamp.
 
