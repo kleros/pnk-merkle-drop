@@ -27,6 +27,7 @@ One-time setup — install at the repo root (this is a yarn workspace), configur
 `snapshots/`:
 
 ```sh
+nvm install            # at the repo root: the Node.js version in .nvmrc, the one CI tests with
 yarn install           # at the repo root
 cd snapshots
 cp .env.example .env   # then fill in the Alchemy RPC URLs and the Filebase token
@@ -44,14 +45,19 @@ Gnosis subgraph is only served through The Graph's gateway, so its URL needs you
 The monthly run is then, from inside this `snapshots/` directory:
 
 ```sh
+nvm use          # the Node.js version in .nvmrc
+yarn test:live   # about 20 seconds, see below
 node cli.js
 ```
 
 That is the whole thing — no arguments needed. The period defaults to the calendar month before
 the run (running any time during August, in UTC, generates the July drop), the amount to compound
 on is read back from the previous period's published snapshots, and the reward formula does the
-rest. The output ends with the IPFS URLs and pre-filled transaction links covered in
-[After the run](#after-the-run).
+rest. The output ends with the IPFS URLs and the seeding steps covered in
+[After the run](#after-the-run). Along the way the run checks itself, and stops rather than publish
+a drop that can't be right — see [Safety checks](#safety-checks). `yarn test:live` comes first
+because the run can't check two things itself: that no KIP-86 source has gone missing from the
+configuration, and that the RPCs still support the `eth_call` state overrides its checks rely on.
 
 The only flags are the escape hatches explained in the sections below:
 
@@ -93,16 +99,19 @@ summed across chains, and `target` is the staking level the drop incentivizes: 3
 2025, increasing by 0.2% each period, capped at 50%. Staking below the target makes the reward
 grow; staking above it makes it shrink.
 
-The adjusted supply is the PNK total supply minus the Kleros Cooperative's holdings — wallets, LP
-positions and unvested Sablier streams across Mainnet, Gnosis and Arbitrum — per
+The adjusted supply is the PNK total supply minus the Kleros Cooperative's holdings — its wallets
+and LP positions across Mainnet, Gnosis and Arbitrum, plus the unvested part of its Sablier streams
+and LlamaPay vesting escrows on Mainnet and Arbitrum, which it can still claw back — per
 [KIP-86](https://forum.kleros.io/t/kip-86-exclude-pnk-held-by-the-kleros-cooperative-from-kip-66/1423).
 The run prints the excluded total with a reminder to cross-check it against the Cooperative's
-[DeBank bundle](https://debank.com/bundles/69929/portfolio).
+[DeBank bundle](https://debank.com/bundles/69929/portfolio). DeBank does not show the LlamaPay
+escrows (as of October 2026), so they are not part of the bundle's total.
 
 Both the total supply and the Cooperative's holdings are read **at the last block of the period**,
 one block per chain — the same UTC instant is a different height on Mainnet, Gnosis and Arbitrum, so
 each is resolved separately and printed. This is what makes a period reproducible: read live, the
-exclusions drift with the clock, because Sablier streams keep vesting and LP positions keep moving.
+exclusions drift with the clock, because Sablier streams and vesting escrows keep vesting and LP
+positions keep moving.
 For July 2026 the drift over the first twelve days of August was 6.28M PNK, 0.82% of the adjusted
 supply — enough to change the reward. It also means the DeBank cross-check is only approximate,
 since DeBank shows the holdings of today rather than those of the period's last block.
@@ -129,6 +138,9 @@ instead. To bypass the lookup (e.g. the PR is not merged yet), pass the total ex
 node cli.js --lastamount=4548884914717575249957358
 ```
 
+The same snapshots are what the formula's stake is checked against (see [Safety checks](#safety-checks)),
+so with `--lastamount` the run doesn't check the stake, and says so.
+
 ## Re-run protection
 
 A run only decides _when_ it happens — the period it generates is derived from the calendar, so
@@ -150,13 +162,17 @@ already disbursed month — not against back-to-back runs before the kleros/cour
 
 The run ends with everything needed to make the drop claimable:
 
-1. **Seed the drops on-chain**, following the printed execution steps in order: seed the Mainnet
+1. **Seed the drops on-chain**, following the printed execution steps in order (the snapshot files
+   can be checked once more right before, see
+   [Verifying snapshots before seeding](#verifying-snapshots-before-seeding)): seed the Mainnet
    merkle drop contract, bridge Gnosis's share via the
    [Gnosis bridge](https://bridge.gnosischain.com/), wrap it xPNK → stPNK on
-   [court.kleros.io](https://court.kleros.io), and seed the Gnosis merkle drop contract. The
-   printed links are pre-filled transactions carrying the merkle roots and amounts of the
-   snapshots just generated; the PNK (Mainnet) and stPNK (Gnosis) allowances for the merkle drop
-   contracts must already be in place.
+   [court.kleros.io](https://court.kleros.io), and seed the Gnosis merkle drop contract. Each
+   seeding is signed as described in [Signing](#signing): the steps give each seeding as a link to
+   the page `node sign.js` serves, which has the browser wallet sign it, followed by what the
+   owner's Trezor One should show. The owner has to hold the month's PNK (Mainnet) and, once bridged
+   and wrapped, stPNK (Gnosis), and its allowances for the merkle drop contracts must already be in
+   place.
 2. **Open a PR to [kleros/court](https://github.com/kleros/court)** adding the printed IPFS URLs
    to `src/assets/snapshots.json` — the source of truth. (`public/snapshots.json`, which the
    frontend serves and this tool reads back, is generated from it by `scripts/emit-snapshots.js`
@@ -184,6 +200,156 @@ and `MerkleRedeem.seedAllocations` reverts outright on a week that already has a
 duplicate run actually costs is a confusing second set of seeding links in Slack. The workflow
 refuses to regenerate a period it has already generated for that reason; dispatch it with
 `force=true` when regenerating is genuinely what you want.
+
+## Safety checks
+
+A seeded drop can't be undone: `MerkleRedeem` can't replace a week's root, and it has no way to give
+tokens back, so PNK seeded against a root nobody can claim from stays locked in it. A run therefore
+stops, before it uploads anything or prints the seeding transactions, as soon as something it
+computed can't be right:
+
+- **Self-test.** Before anything else, the run runs the offline test suite (see [Tests](#tests)) and
+  doesn't start if any of it fails, so code or dependency versions that break it never produce a drop.
+- **Stake.** The formula's stake is the previous period's, which the run reads from the subgraph again.
+  Each chain's stake has to be, to the wei, the `averageTotalStaked` of its published snapshot of that
+  period, so a subgraph whose stake history now adds up to another stake stops the run.
+- **Pinned blocks.** Each chain's block has to be its last one before the period ends.
+- **KIP-86 exclusions.** The helpers stop on what would otherwise be silently miscounted: Uniswap V4
+  positions their Transfer events don't account for, V4 positions holding more PNK than the
+  PoolManager, a V2 pair that doesn't trade PNK, Sablier streams refunding more PNK than their
+  contract holds, a LlamaPay factory whose events miss escrows, an escrow holding less than it
+  reports locked.
+- **Reward.** The exclusions have to leave a positive supply, the stake has to be a share of it, and
+  the target has to be the one the KIP-66 schedule sets for the period.
+- **Before publishing**, on each snapshot exactly as it will be uploaded: every claim is its pro-rata
+  share of the drop, under its checksummed address, for no KIP-86 address, with a leaf and a proof
+  that the contract's own MerkleProof accepts, under a root that commits to exactly those claims;
+  and the chains' drops split the reward. Then on-chain: the previous week is seeded and this one
+  isn't (or already holds this exact root), the chain's MerkleRedeem distributes the chain's token,
+  and the deployed MerkleRedeem accepts every claim, through an `eth_call` that writes the root into
+  the week's storage slot.
+
+The checks are in [`src/invariants.js`](src/invariants.js). What none of them can catch is a new
+kind of Cooperative position the run doesn't look for at all (the DeBank cross-check is still the
+way to notice one), or a wrong input the checks take from the same place the computation does, such
+as the subgraph's stake history for the period being generated (the next run checks it against the
+snapshots this run publishes, but by then they have been seeded).
+
+### Verifying snapshots before seeding
+
+The per-file and on-chain checks can be run again on snapshot files, by anyone, e.g. by a second
+person right before seeding:
+
+```sh
+node verify-snapshot.js .cache/snapshot-2026-09.json .cache/xdai-snapshot-2026-09.json
+```
+
+They catch a file that was corrupted, edited carelessly, or built for the wrong period, block, week
+or contract, and they bound what a bad file can cost: its claims can't add up to more than the amount
+the seeding transaction carries, which the device shows. They don't recompute the drop: they take the
+stakes, the adjusted supply and the amount from the files, and don't repeat the run's reward, supply
+or KIP-86 checks. So a file that is wrong but consistent with itself passes them, whether a wrong
+input made it so or it was forged on the machine that ran `cli.js`.
+
+It takes the week a file would be seeded as from [`snapshots.json`](https://court.kleros.io/snapshots.json)
+(the position the file has, or will be appended at) and needs the RPC URLs in `.env`. To check what
+was pinned to IPFS rather than a local copy, download it first under its own name, e.g.
+`curl -o snapshot-2026-09.json https://cdn.kleros.link/ipfs/<cid>/snapshot-2026-09.json`. Once every
+check has passed, it prints the execution steps `cli.js` prints, bridging included, for the weeks
+that aren't seeded yet: each seeding's link to the seeding page, and the transaction the way the
+hardware wallet will show it. Given only one chain's file, it says it couldn't check the split
+between the chains, and it refuses two files of the same chain and period.
+
+### Signing
+
+The seeding transactions are what make a drop permanent. Each one is built from the run's output and
+checked on the hardware wallet against a block computed independently, on another machine:
+
+1. Someone other than the person who ran `cli.js` checks out a reviewed commit of `master` on their
+   own machine, downloads the files from IPFS, runs `verify-snapshot.js` on them with their own RPC
+   URLs, and sends the signer the block it prints for each unseeded week, over a different channel
+   from the one the IPFS links came through.
+2. The signer follows the execution steps in order, from `snapshots/`. `node sign.js`, given the
+   period's snapshot files as the steps name them (those `cli.js` wrote to `.cache/`, or those
+   `verify-snapshot.js` was given), serves the seeding page on `127.0.0.1:8765` for their seedings
+   only, and each seeding's link opens it in the browser whose wallet (MetaMask, Rabby…) holds the
+   owner's hardware wallet account. The wallet asks for the device's PIN and passphrase itself.
+   Ethereum is seeded first. Gnosis's share only reaches the owner on Gnosis once it has been bridged
+   and wrapped into stPNK, the steps in between, and until then the page refuses its seeding for want
+   of stPNK. The page loads nothing from the internet and only accepts a `seedAllocations` call to
+   the chain's MerkleRedeem, at the address and from the owner in `config.js`, of the root and amount
+   of the chain's snapshot file, which the server hands it: a link from anywhere else, a site or a
+   message, can't have it seed anything else. Its Check runs, through the wallet, everything the
+   seeding needs: the selected account is the owner, the wallet is on the chain, the owner has no
+   transaction pending, the MerkleRedeem has that owner and token, the week isn't seeded and comes
+   right after a seeded one, no earlier week has the root (so a period's files can't seed it twice),
+   the owner holds and has approved the amount, the transaction succeeds when simulated as the owner,
+   and the wallet is still on that account and chain at the end. Send is only offered after a Check
+   that no change of the wallet's account or chain interrupted, and stops if one interrupts its own
+   checks. It runs the checks again, hands the wallet exactly that transaction with no value and the
+   chain's ID, then waits for it to be mined with the week's root, asking again when a read fails;
+   once the wallet may have sent it, the page offers nothing more until it is reloaded, and a reload
+   while the transaction is pending stops at the pending check.
+   `src/signer/seed.js` holds the page's logic and its state, which the suite runs against a fake
+   wallet. Signing with `cast send --trezor` was given up: a Trezor One takes its PIN and passphrase
+   from the computer, which cast can't give it, and the owner's account is on a Trezor One with a
+   passphrase.
+3. On the device, the To address and the data are checked against the block from step 1, not against
+   the page or the block `cli.js` printed. The block is what the owner's Trezor One shows: "Send
+   message to" the address ("message" being how it shows a call of no value), then, from firmware
+   1.14.1 on, the 100 bytes of data in 5 pages of 24, the way the block lists them. Those 100 bytes
+   are the whole call, `seedAllocations` (`4CD488AB`) and its week, root and amount, so every page has
+   to match. An amount in place of "message" is a transfer, not a seeding: a token transfer shows its
+   recipient as the address, which can be the MerkleRedeem's, and no data pages, and would lock the
+   tokens in the MerkleRedeem for good. Earlier firmware shows only the first page, which doesn't
+   reach the week, the root or the amount: reject the transaction, update the firmware, and sign
+   again. The sending account and the network, which the device doesn't show, don't need checking:
+   the MerkleRedeem only takes a seeding from its owner, and a seeding sent on the other chain only
+   costs gas, since neither MerkleRedeem address holds a contract there that accepts it. Another
+   device that shows the data in hex is checked against the link's `data=`, the same 100 bytes. Any
+   difference means rejecting the transaction.
+
+This catches a web page, browser extension or laptop that changes the transaction between the files
+and the device, and a file edited after the run. It can't catch a file that is wrong from the start
+but consistent with itself: the second person checks that the files are what gets signed, not that
+the drop is right.
+
+## Tests
+
+```sh
+yarn test        # offline, a few seconds: what the run itself runs first
+yarn test:live   # reads the chains through the RPC URLs in .env, about 20 seconds
+```
+
+- `test/golden.test.js` regenerates the August 2026 drop from the stake events the subgraph served for
+  it, served in the same scrambled order, and requires the published snapshots, byte for byte, along
+  with the reward that produced them. The inputs are in `test/fixtures/golden-2026-08.json`, recorded
+  by `test/fixtures/generate-golden.js`. `test/subgraph-events.test.js` checks that a stake history
+  is refused while the subgraph lags behind the period or reports indexing errors.
+- `test/stake-averaging.test.js`, `test/reward.test.js` and `test/merkle.test.js` pin the averaging,
+  the formula and the merkle tree, the last one against the contract's own leaf and proof rules.
+- `test/config.test.js` pins `KIP_86_EXCLUDED_ADDRESSES` to the list in the KIP. Changing it takes a
+  KIP, and means changing the test too, citing it.
+- `test/kip86-helpers.test.js` runs the exclusion helpers against fake contracts that only answer at
+  the pinned block, and `test/invariants.test.js` makes the run's checks stop, except five guards no
+  test reaches yet: a zero total or per-juror average stake, a malformed proof, an
+  `averageTotalStaked` that isn't the sum of the claims' stakes, and a short Multicall3 answer. Two
+  more, claims adding up to more than the drop and more than a wei of dust per claim, can't fail
+  once the per-claim checks before them pass; they stay as a backstop.
+- `test/seeding.test.js` pins the seeding link and every device line to the September 2026
+  seeding, and the order of the execution steps to the October 2026 ones. `test/signer.test.js`
+  runs the seeding page's logic against a fake wallet: the links it refuses, among them any that
+  isn't the seeding of the snapshot files `sign.js` read, the checks that stop it, the one
+  transaction it hands the wallet once they pass, and when it offers to check or send again. It also
+  checks that the server answers only requests addressed to 127.0.0.1 or localhost, and that
+  `sign.js` listens on 127.0.0.1. `test/redact.test.js` checks that errors print without
+  the API keys, and `test/self-test.test.js` that none of them reaches the suite.
+- `test/live` reads the September 2026 exclusions at that period's blocks, where they can't change
+  any more. It reads them from every source that held PNK at those blocks, so dropping one of those
+  from the configuration fails it; a contract that held none can still be dropped unnoticed. It also
+  checks the August 2026 claims against the deployed MerkleRedeem contracts, on their own week and
+  through the state override on a week that will never be seeded, and that the contracts are still
+  owned by the account the seedings are signed from.
 
 ## Implementation Details
 
