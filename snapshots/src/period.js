@@ -6,9 +6,8 @@ import { BigNumber } from "ethers";
  * seeded as.
  *
  * Left to itself the period is the calendar month before the run, decided the moment the run starts. Callers
- * that decided the period beforehand, as the monthly workflow does before it checks and starts the run, or
- * that regenerate an older one, pin it instead. Both paths resolve to the period's month and derive
- * everything from that, so they cannot drift apart.
+ * that regenerate an older one, or run the one the monthly workflow was dispatched with, pin it instead. Both
+ * paths resolve to the period's month and derive everything from that, so they cannot drift apart.
  *
  * @param {string} [period] The period to generate, as `YYYY-MM`. Defaults to the month before `now`.
  * @param {Date} [now] When the run happens.

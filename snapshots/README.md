@@ -4,17 +4,14 @@ This utility generates the monthly snapshots for the PNK airdrop — one per cha
 juror's claimable amount as a merkle tree — pins them to IPFS, and prints the transactions that
 seed the drops on-chain.
 
-The run is automated: the
-[Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs it shortly after each
-period closes (03:41 UTC on the 1st), posts the results — supply and KIP-86 figures, reward, IPFS
-URLs — to Slack, and keeps the files it wrote with the run. The credentials come from the
-repository's Actions secrets — the [.env.example](.env.example) names except
-`SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose public URL is set in the workflow itself, plus
-`SLACK_WEBHOOK_URL`. The workflow can also be dispatched manually, where the `--period`,
-`--lastamount` and `--force` escape hatches below are exposed as inputs. Everything under
-[After the run](#after-the-run) stays manual, starting from the IPFS URLs in the Slack message.
-Running locally as described below still works and shares nothing with the automation except the
-secrets' values. See [Automation](#automation) for what to watch.
+The run can be started from GitHub: once a period is over, someone dispatches the
+[Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) with it, and the run's page
+shows the results (supply and KIP-86 figures, reward, IPFS URLs) and keeps the files it wrote. The
+credentials come from the repository's Actions secrets: the [.env.example](.env.example) names
+except `SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose public URL is set in the workflow itself. Everything
+under [After the run](#after-the-run) stays manual, starting from the IPFS URLs on the run's page.
+Running locally as described below still works and shares nothing with the workflow except the
+secrets' values. See [Automation](#automation).
 
 Jurors claim against the snapshots listed in
 [kleros/court's `snapshots.json`](https://github.com/kleros/court/blob/master/src/assets/snapshots.json),
@@ -70,8 +67,8 @@ Options:
   --version     Show version number                                    [boolean]
   --period      The period to generate, as YYYY-MM. Defaults to the calendar
                 month before the run, resolved when it starts. Pass it to
-                regenerate an older period, or to run the one decided
-                before the run started, as the monthly workflow does.   [string]
+                regenerate an older period. The monthly workflow passes the
+                one it was dispatched with.                             [string]
   --lastamount  The amount of tokens, in wei, that were distributed in the
                 last period. Defaults to the sum read back from all of the
                 last period's published snapshots.                      [string]
@@ -82,11 +79,9 @@ Options:
 ```
 
 `--period` pins the period instead of taking it from the calendar when the run starts: to
-regenerate an older one, or to run the one decided beforehand, as the [workflow](#automation) does.
-It resolves the period once, from when its run was created, checks it isn't generated already, and
-only then starts `cli.js` with it, so a run that starts late, or a re-run in a later month, still
-generates the period it was for. `--period` also refuses a period that has not finished yet, or
-one before the September 2025 anchor the reward schedule counts from.
+regenerate an older one, or to run the one the [workflow](#automation) was dispatched with, so that
+re-running one of its runs generates the same period, even in a later month. It refuses a period
+that has not finished yet, or one before the September 2025 anchor the reward schedule counts from.
 
 ## The reward formula
 
@@ -186,28 +181,25 @@ The run ends with everything needed to make the drop claimable:
 
 ## Automation
 
-The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `cli.js` on the 1st
-and posts the result to Slack; seeding and the kleros/court PR above stay manual. It only runs
-master's code, and runs that overlap wait for each other. Two things are worth knowing about it.
+The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `cli.js` with
+master's code and the repository's secrets when someone dispatches it (Actions → Monthly Snapshot →
+Run workflow) with the period, usually the month that just closed; `lastamount` and `force` are the
+escape hatches above. The run's page shows what `cli.js` reported from `[1/4]` on, KIP-86 figures,
+reward and IPFS URLs included, and keeps the snapshot files, and a Safe's batch files, for 90 days.
+It leaves out the execution steps, which stay in the log: they are signed from what
+`verify-snapshot.js` prints on a second person's machine (see [Signing](#signing)). Seeding and the
+kleros/court PR above stay manual.
 
-**A silent month is the failure that matters.** GitHub disables scheduled workflows in a public
-repository after 60 days with no repository activity, and this repo regularly goes quiet for
-longer than that between releases. The workflow re-enables itself on every run (unless someone
-disabled it by hand), but that is a best effort rather than a guarantee — GitHub does not document
-the call as resetting the clock, and a schedule that is already disabled never runs to re-enable
-itself. Failures post to Slack, but this one produces nothing at all, and neither does a scheduled
-run GitHub drops, which it says can happen, or a Slack webhook that stops working. If a month goes
-by with no message, check the Actions tab before assuming nothing happened.
+It has no schedule, on purpose: the run is the first of the steps someone takes that day anyway,
+and a schedule fails silently. GitHub disables a public repository's scheduled workflows after 60
+days without activity, which this one regularly goes, and says it can drop a scheduled run. A late
+run loses nothing, since every chain read is pinned to the period's last block. Periods still go in
+order: a run reads the previous period's published snapshots, and stops unless the previous week is
+seeded.
 
-**Re-running is safe, but not free.** Every chain read is pinned to the period's last block, so a
-second run of the same period produces identical files, identical CIDs and identical merkle roots,
-and `MerkleRedeem.seedAllocations` reverts outright on a week that already has a root. What a
-duplicate run actually costs is a confusing second Slack message for a period that may already be
-seeded. The workflow refuses to regenerate a period it has already generated for that reason;
-dispatch it with `force=true` when regenerating is genuinely what you want. A run that failed
-before generating leaves nothing behind for that check to find, so it can simply be dispatched
-again, and re-running a run is never refused because of its own files. A re-run also generates the
-period of the run it repeats, even in a later month.
+Re-running is safe: a second run of the same period produces identical files, identical CIDs and
+identical merkle roots, and `MerkleRedeem.seedAllocations` reverts outright on a week that already
+has a root. Once the index lists the period, a run refuses it unless dispatched with `force`.
 
 ## Safety checks
 
