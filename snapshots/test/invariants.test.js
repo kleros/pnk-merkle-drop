@@ -17,7 +17,7 @@ import {
   verifyMerkleProof,
 } from "../src/invariants.js";
 import { periodDates } from "../src/period.js";
-import { FakeChain, Revert, withoutRetryDelays } from "./support/fake-chain.js";
+import { FakeChain, Revert, RpcFailure, withoutRetryDelays } from "./support/fake-chain.js";
 import { buildSnapshot } from "./support/snapshot.js";
 
 const wei = (value) => BigNumber.from(value);
@@ -428,11 +428,25 @@ describe("seeder", () => {
     );
   });
 
-  it("stops on an owner with code that isn't a Safe 1.4.1", async () => {
-    await assert.rejects(seeder(chainWith(SAFE, { ...safe141, VERSION: () => "1.3.0" }), SAFE), violates(/is 1\.3\.0/));
-    await withoutRetryDelays(() =>
-      assert.rejects(seeder(chainWith(SAFE, { nonce: () => 3 }), SAFE), violates(/VERSION\(\) doesn't answer/))
+  it("stops on an owner with code that isn't a Safe 1.4.1, or whose version the RPC doesn't give", async () => {
+    await assert.rejects(
+      seeder(chainWith(SAFE, { ...safe141, VERSION: () => "1.3.0" }), SAFE),
+      violates(/its VERSION\(\) is 1\.3\.0, while the seeding is only built for Safe 1\.4\.1/)
     );
+    await withoutRetryDelays(async () => {
+      // a contract without VERSION() reverts, and an RPC that keeps failing fails too: the message names both
+      await assert.rejects(
+        seeder(chainWith(SAFE, { nonce: () => 3 }), SAFE),
+        violates(/VERSION\(\) failed \(.+\): it isn't a Safe, or the RPC failed/)
+      );
+      const failing = () => {
+        throw new RpcFailure("429 Too Many Requests");
+      };
+      await assert.rejects(
+        seeder(chainWith(SAFE, { ...safe141, VERSION: failing }), SAFE),
+        violates(/VERSION\(\) failed \(429 Too Many Requests\): it isn't a Safe, or the RPC failed/)
+      );
+    });
   });
 });
 

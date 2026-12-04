@@ -320,11 +320,20 @@ export async function assertSeeder({ provider, chainId, merkleRedeem, owner }) {
   );
   if ((await retry(() => provider.getCode(owner))) === "0x") return { kind: "account" };
   const safe = new Contract(owner, SAFE_ABI, provider);
-  const version = await retry(() => safe.VERSION()).catch(() => undefined);
+  let version;
+  let failure;
+  try {
+    version = await retry(() => safe.VERSION());
+  } catch (error) {
+    // a contract that isn't a Safe can't answer, but neither can an RPC that keeps failing: say which it was
+    failure = error;
+  }
   check(
     version === "1.4.1",
-    `Chain ${chainId}: the MerkleRedeem's owner ${owner} has code, but isn't a Safe 1.4.1 (VERSION() ` +
-      `${version === undefined ? "doesn't answer" : `is ${version}`}), which the seeding is only built for`
+    `Chain ${chainId}: the MerkleRedeem's owner ${owner} has code, but ` +
+      (failure
+        ? `VERSION() failed (${failure.reason ?? failure.message}): it isn't a Safe, or the RPC failed`
+        : `its VERSION() is ${version}, while the seeding is only built for Safe 1.4.1`)
   );
   const [threshold, owners, nonce] = await Promise.all([
     retry(() => safe.getThreshold()),
