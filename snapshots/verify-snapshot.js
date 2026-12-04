@@ -182,6 +182,8 @@ const main = async () => {
 };
 
 main().catch((error) => {
-  console.error(`\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}`);
-  process.exit(1);
+  // exits once the message is written: Node writes to a pipe asynchronously on Linux and macOS (see cli.js)
+  process.exitCode = 1;
+  const message = `\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}\n`;
+  process.stderr.write(message, () => process.exit());
 });

@@ -689,6 +689,8 @@ const main = async () => {
 
 main().catch((error) => {
   // The whole error, as Node would print it, without the API keys that ethers puts in a failing request's URL.
-  console.error(redact(inspect(error, { depth: 5 })));
-  process.exit(1);
+  // Node writes to a pipe asynchronously on Linux and macOS, as when the monthly workflow tees the output, so
+  // the process exits once the error is written rather than at once, which would cut a long one short.
+  process.exitCode = 1;
+  process.stderr.write(`${redact(inspect(error, { depth: 5 }))}\n`, () => process.exit());
 });
