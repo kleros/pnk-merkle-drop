@@ -57,11 +57,13 @@ export function methodCall(to, method, values) {
 }
 
 // The Transaction Builder's serialization for its checksum (apps/tx-builder/src/lib/checksum.ts in
-// safe-global/safe-wallet-monorepo): each object as its sorted keys, then its values in that order.
+// safe-global/safe-wallet-monorepo): each object as its sorted keys, then its values in that order. The Builder
+// sorts the keys by UTF-16 code unit, as sort() does, which a locale's order wouldn't reproduce.
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const serialize = (json) => {
   if (Array.isArray(json)) return `[${json.map(serialize).join(",")}]`;
   if (typeof json === "object" && json !== null) {
-    const keys = Object.keys(json).sort();
+    const keys = Object.keys(json).sort(byCodeUnit);
     return `{${JSON.stringify(keys)}${keys.map((key) => `${serialize(json[key])},`).join("")}}`;
   }
   return JSON.stringify(json, (_, value) => (value === undefined ? null : value));
