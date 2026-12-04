@@ -6,14 +6,15 @@ seed the drops on-chain.
 
 The run is automated: the
 [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs it shortly after each
-period closes (03:41 UTC on the 1st) and posts the results — supply and KIP-86 figures, reward,
-IPFS URLs, pre-filled seeding transactions — to Slack. The credentials come from the repository's
-Actions secrets — the [.env.example](.env.example) names except `SUBGRAPH_KLEROS_DISPLAY_MAINNET`,
-whose public URL is set in the workflow itself, plus `SLACK_WEBHOOK_URL`. The workflow can also be
-dispatched manually, where the `--period`, `--lastamount` and `--force` escape hatches below are
-exposed as inputs. Everything under [After the run](#after-the-run) stays manual — the Slack
-message carries the links. Running locally as described below still works and shares nothing with
-the automation except the secrets' values. See [Automation](#automation) for what to watch.
+period closes (03:41 UTC on the 1st), posts the results — supply and KIP-86 figures, reward, IPFS
+URLs — to Slack, and keeps the files it wrote with the run. The credentials come from the
+repository's Actions secrets — the [.env.example](.env.example) names except
+`SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose public URL is set in the workflow itself, plus
+`SLACK_WEBHOOK_URL`. The workflow can also be dispatched manually, where the `--period`,
+`--lastamount` and `--force` escape hatches below are exposed as inputs. Everything under
+[After the run](#after-the-run) stays manual, starting from the IPFS URLs in the Slack message.
+Running locally as described below still works and shares nothing with the automation except the
+secrets' values. See [Automation](#automation) for what to watch.
 
 Jurors claim against the snapshots listed in
 [kleros/court's `snapshots.json`](https://github.com/kleros/court/blob/master/src/assets/snapshots.json),
@@ -197,9 +198,10 @@ is still enabled on the Actions tab before assuming nothing happened.
 **Re-running is safe, but not free.** Every chain read is pinned to the period's last block, so a
 second run of the same period produces identical files, identical CIDs and identical merkle roots,
 and `MerkleRedeem.seedAllocations` reverts outright on a week that already has a root. What a
-duplicate run actually costs is a confusing second set of seeding links in Slack. The workflow
-refuses to regenerate a period it has already generated for that reason; dispatch it with
-`force=true` when regenerating is genuinely what you want.
+duplicate run actually costs is a confusing second Slack message for a period that may already be
+seeded. The workflow refuses to regenerate a period it has already generated for that reason;
+dispatch it with `force=true` when regenerating is genuinely what you want. A run that failed
+leaves nothing behind for that check to find, so it can simply be dispatched again.
 
 ## Safety checks
 

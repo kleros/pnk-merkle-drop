@@ -57,16 +57,9 @@ jobs:
         # (the implicit default shell does not) — without it, `node cli.js |
         # tee` would report tee's exit code and a failed run would go green.
         shell: bash
+    # The secrets are given only to the steps that use them, as in snapshots-tests.yml: not to the
+    # dependency install, which runs third-party code (yarn packs the git dependencies from source).
     env:
-      ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
-      ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
-      ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
-      FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
-      # The mainnet subgraph is served from the public studio URL (same value
-      # as .env.example); only the Gnosis one embeds a The Graph API key.
-      SUBGRAPH_KLEROS_DISPLAY_MAINNET: https://api.studio.thegraph.com/query/61738/kleros-display-mainnet/version/latest
-      SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
-      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
       FORCE: ${{ inputs.force }}
       # Every secret whose value can surface in cli.js output: RPC and subgraph
       # errors quote the keyed URL they failed on. Named once so that the check
@@ -77,6 +70,13 @@ jobs:
         FILEBASE_TOKEN SUBGRAPH_KLEROS_DISPLAY_GNOSIS
     steps:
       - name: Check required secrets
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: |
           missing=()
           for name in $KEYED_SECRETS SLACK_WEBHOOK_URL; do
@@ -140,33 +140,45 @@ jobs:
             exit 1
           fi
 
+      # Installed and built the way snapshots-tests.yml does, which runs on every PR.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Enable corepack (yarn 4)
         run: corepack enable
 
+      # no dependency cache in a job that holds secrets
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
-          cache: yarn
+          node-version-file: .nvmrc
 
+      # No install scripts: they are how most npm supply-chain attacks reach CI, and the run needs none
+      # of them (its native dependencies ship prebuilt binaries for linux-x64; the self-test loads them).
       - name: Install dependencies
+        env:
+          YARN_ENABLE_SCRIPTS: "false"
         run: yarn install --immutable
 
-      # yarn 4 runs neither the root `prepare` hook (a yarn-1-era convention) nor
-      # a workspace's own on install, and @kleros/merkle-tree's entry point is a
-      # gitignored build output — without this, cli.js dies at import with
-      # ERR_MODULE_NOT_FOUND. `build:commonjs` rather than `build`/`prepare`
-      # because those shell out to npm-run-all, which is a root devDependency and
-      # so is not on a workspace script's PATH; package.json's `main` is the only
-      # entry point Node resolves here, and that is what build:commonjs produces.
+      # @kleros/merkle-tree's entry point is a gitignored build output, which yarn 4 doesn't build on
+      # install. Its `build` and `prepare` scripts can't run here (they call npm-run-all, a root
+      # dependency), and `main`, the file Node loads, is what build:commonjs makes.
       - name: Build the merkle-tree workspace
         run: yarn workspace @kleros/merkle-tree run build:commonjs
 
       - name: Generate the snapshots
+        id: generate
         working-directory: snapshots
         timeout-minutes: 330
         env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          # The mainnet subgraph is served from the public studio URL (same value
+          # as .env.example); only the Gnosis one embeds a The Graph API key.
+          SUBGRAPH_KLEROS_DISPLAY_MAINNET: https://api.studio.thegraph.com/query/61738/kleros-display-mainnet/version/latest
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
           LASTAMOUNT: ${{ inputs.lastamount }}
           PERIOD: ${{ steps.period.outputs.period }}
         run: |
@@ -176,17 +188,22 @@ jobs:
           node cli.js "${args[@]}" 2>&1 | tee run.log
 
       # Both this run's output and the marker the guard above reads, so it is
-      # uploaded before any step that could fail: by the time cli.js has written
-      # these files it has also pinned them to IPFS, and a later failure must not
-      # leave the period looking un-generated. Nothing is uploaded when the run
-      # failed before generating, which is what lets that case be retried freely.
+      # uploaded right after the run, before any step that could fail: once
+      # cli.js has succeeded, the snapshots are pinned to IPFS and their seeding
+      # steps printed, and a later failure must not leave the period looking
+      # un-generated. Nothing is uploaded when cli.js failed, even after writing
+      # a file (an IPFS upload can fail between the two chains'), which is what
+      # lets that case be retried freely: a retry regenerates the same files.
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: steps.generate.outcome == 'success'
         with:
           name: snapshots-${{ steps.period.outputs.period }}
           # .cache is a dotted path, which upload-artifact skips by default
           include-hidden-files: true
-          path: snapshots/.cache/*snapshot-*.json
+          # the snapshots, and the Transaction Builder batches when a Safe seeds them
+          path: |
+            snapshots/.cache/*snapshot-*.json
+            snapshots/.cache/safe-*.json
           retention-days: 90
           if-no-files-found: ignore
           # a re-run of a failed attempt re-uploads the same name; without
@@ -198,13 +215,16 @@ jobs:
       # that the KIP-86 excluded total and adjusted supply are carried too —
       # the Slack message asks the operator to cross-check that number against
       # DeBank, and cutting at [3/4] left it out of the only place they see.
+      # It stops before the execution steps: they are signed from what
+      # verify-snapshot.js prints on a second person's machine, not from these
+      # (see "Signing" in snapshots/README.md), and they stay in the full log.
       #
       # This runs after the snapshots are pinned, so it must not fail the job:
       # going red over a cosmetic change to cli.js's log format would invite a
       # force re-dispatch and a second set of seeding links. Warn and fall back.
       - name: Extract the run summary
         run: |
-          sed -n '/^\[1\/4\]/,$p' snapshots/run.log > snapshots/summary.txt
+          sed -n '/^\[1\/4\]/,$p' snapshots/run.log | sed '/^Execution Steps/,$d' > snapshots/summary.txt
           if [ ! -s snapshots/summary.txt ]; then
             echo "::warning::The '[1/4]' marker is missing from the run output — cli.js's log format changed; update the sed here. Falling back to the tail of the log."
             tail -n 40 snapshots/run.log > snapshots/summary.txt
@@ -220,6 +240,13 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           GUARD_OUTCOME: ${{ steps.guard.outcome }}
           PERIOD: ${{ steps.period.outputs.period }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # only to scrub their values out of the message, see below
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
         run: |
           if [ -z "$SLACK_WEBHOOK_URL" ]; then
             echo "::warning::SLACK_WEBHOOK_URL is not set — skipping the Slack notification"
@@ -228,7 +255,7 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [ "$JOB_STATUS" = "success" ]; then
             summary=$(cat snapshots/summary.txt)
-            text=$(printf ':white_check_mark: *PNK snapshots generated for %s* — <%s|full log>\n```%s```\n*Next:* cross-check the KIP-86 total against DeBank, seed the drops on-chain, and open the kleros/court PR — see "After the run" in snapshots/README.md.' \
+            text=$(printf ':white_check_mark: *PNK snapshots generated for %s* — <%s|full log and files>\n```%s```\n*Next:* cross-check the KIP-86 total against DeBank; a second person runs verify-snapshot.js on the IPFS files and the drops are seeded by the steps it prints; open the kleros/court PR — see "After the run" in snapshots/README.md.' \
               "$PERIOD" "$run_url" "$summary")
           elif [ "$GUARD_OUTCOME" = "failure" ]; then
             # the run refused itself rather than post a second set of seeding
