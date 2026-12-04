@@ -1,14 +1,6 @@
 import { utils } from "ethers";
 import { basename, dirname, join } from "path";
-import { OMNIBRIDGE, XPNK } from "./config.js";
-import {
-  MULTI_SEND_CALL_ONLY,
-  methodCall,
-  safeTransaction,
-  safeTxHashes,
-  transactionBuilderBatch,
-  transactionBuilderLink,
-} from "./safe.js";
+import { methodCall, safeTxHashes, transactionBuilderBatch, transactionBuilderLink } from "./safe.js";
 
 /*
  * The transaction that seeds a chain's drop, written out the way the owner's Trezor One shows it, so that a
@@ -180,8 +172,8 @@ export function executionSteps(seedings, { period } = {}) {
 
 /**
  * Whether a Safe seeds these seedings: cli.js and verify-snapshot.js give each the `seeder` assertSeeder found
- * on-chain, and a seeding without one is seeded from the owner's own account. Both chains have to be seeded the
- * same way, since whoever seeds Ethereum bridges Gnosis's share to whoever seeds Gnosis.
+ * on-chain, and a seeding without one is seeded from the owner's own account. Both MerkleRedeems are handed to the
+ * Safe in one go (see "Seeding from a Safe" in the README), so one of each is refused.
  */
 function seededBySafe(seedings) {
   const kinds = new Set(seedings.map(({ seeder }) => (seeder ? seeder.kind : "account")));
@@ -192,77 +184,37 @@ function seededBySafe(seedings) {
 }
 
 /**
- * The Safe transactions that seed a period's drops, one for each chain with a week left to seed. Ethereum's
- * seeds its drop and bridges Gnosis's share to the Safe that seeds Gnosis; Gnosis's, once that has arrived,
- * wraps it into stPNK and seeds Gnosis's drop. Each approves exactly what it spends, so it leaves the Safe with
- * no allowance behind. Gnosis's share is bridged in the same transaction that
- * seeds Ethereum, so once Ethereum's week is seeded it isn't bridged again, and the transactions are only built
- * from both chains' seedings: from Ethereum's alone, Gnosis's share would never be bridged.
+ * The Safe transaction that seeds each chain's week left to seed: a single seedAllocations call, which takes the
+ * drop from the Safe, so the Safe has to hold it and to have approved its MerkleRedeem, once and for good. Only the
+ * Safe's own seedings can spend that approval, since seedAllocations takes the drop from its caller, the owner.
  */
 function safeSeedings(seedings, period) {
   const match = /^(\d{4})-(\d{2})$/.exec(period ?? "");
   if (!match) throw new Error(`Seeding from a Safe takes the period, as YYYY-MM, to name its files: got ${period}`);
   // the period's end rather than the run's time, so that every run and verify-snapshot.js write the same file
   const createdAt = Date.UTC(Number(match[1]), Number(match[2]), 1);
-  const [mainnet, gnosis] = [1, 100].map((chainId) => seedings.find((seeding) => seeding.chainId === chainId));
-  if (!mainnet || !gnosis) {
-    throw new Error("Seeding from a Safe takes both chains' files: Ethereum's transaction bridges Gnosis's share");
-  }
-  const unseeded = (seeding) => seeding !== undefined && seeding.status !== "seeded";
-
-  const plans = [];
-  if (unseeded(mainnet)) {
-    const pnk = mainnet.token;
-    const calls = [
-      methodCall(pnk, "approve", [mainnet.merkleRedeem, mainnet.amount]),
-      methodCall(mainnet.merkleRedeem, "seedAllocations", [mainnet.week, mainnet.root, mainnet.amount]),
-    ];
-    if (unseeded(gnosis)) {
-      calls.push(
-        methodCall(pnk, "approve", [OMNIBRIDGE, gnosis.amount]),
-        methodCall(OMNIBRIDGE, "relayTokens", [pnk, gnosis.owner, gnosis.amount])
-      );
-    }
-    plans.push({ seeding: mainnet, calls, bridges: unseeded(gnosis) });
-  }
-  if (unseeded(gnosis)) {
-    const stPnk = gnosis.token;
-    plans.push({
-      seeding: gnosis,
-      calls: [
-        methodCall(XPNK, "approve", [stPnk, gnosis.amount]),
-        methodCall(stPnk, "deposit", [gnosis.amount]),
-        methodCall(stPnk, "approve", [gnosis.merkleRedeem, gnosis.amount]),
-        methodCall(gnosis.merkleRedeem, "seedAllocations", [gnosis.week, gnosis.root, gnosis.amount]),
-      ],
-      bridges: false,
+  return seedings
+    .filter(({ status }) => status !== "seeded")
+    .map((seeding) => {
+      const { chainId, owner: safe, seeder, week, root, amount, merkleRedeem, file } = seeding;
+      const { name } = networkOf(chainId);
+      if (!file) throw new Error(`The ${name} seeding has no snapshot file to write its batch next to`);
+      const call = methodCall(merkleRedeem, "seedAllocations", [week, root, amount]);
+      return {
+        seeding,
+        call,
+        hashes: safeTxHashes({ chainId, safe, to: call.to, data: call.data, nonce: seeder.nonce }),
+        path: join(dirname(file), `safe-${name.toLowerCase()}-${period}.json`),
+        batch: transactionBuilderBatch({
+          chainId,
+          safe,
+          name: `PNK drop ${period}, ${name} week ${week}`,
+          description: `Seeds week ${week} on ${name} with the drop of ${basename(file)}.`,
+          createdAt,
+          calls: [call],
+        }),
+      };
     });
-  }
-
-  return plans.map(({ seeding, calls, bridges }) => {
-    const { chainId, owner: safe, seeder, week, file } = seeding;
-    const { name } = networkOf(chainId);
-    if (!file) throw new Error(`The ${name} seeding has no snapshot file to write its batch next to`);
-    const transaction = safeTransaction(calls);
-    return {
-      seeding,
-      calls,
-      bridges,
-      transaction,
-      hashes: safeTxHashes({ chainId, safe, nonce: seeder.nonce, ...transaction }),
-      path: join(dirname(file), `safe-${name.toLowerCase()}-${period}.json`),
-      batch: transactionBuilderBatch({
-        chainId,
-        safe,
-        name: `PNK drop ${period}, ${name} week ${week}`,
-        description:
-          `Seeds week ${week} on ${name} with the drop of ${basename(file)}` +
-          (bridges ? ", and bridges Gnosis's share to the Safe that seeds Gnosis." : "."),
-        createdAt,
-        calls,
-      }),
-    };
-  });
 }
 
 /**
@@ -280,85 +232,52 @@ export function seedingFiles(seedings, { period } = {}) {
 }
 
 /**
- * The steps when a Safe owns the MerkleRedeems: for each chain, its Safe transaction, imported into the
- * Transaction Builder from the batch file, with every call the way the Builder shows it, and the hashes the
- * owners' devices show when they sign it, at the Safe's next nonce.
+ * The steps when a Safe owns the MerkleRedeems: for each chain, what the Safe has to hold, its transaction,
+ * imported into the Transaction Builder from the batch file, the call the way the Builder shows it, and the
+ * hashes the owners' devices show when they sign it, at the Safe's next nonce. The chains don't wait on each other.
  */
 function safeExecutionSteps(seedings, period) {
   const plans = safeSeedings(seedings, period);
-  const [mainnet, gnosis] = [1, 100].map((chainId) => seedings.find((seeding) => seeding.chainId === chainId));
-  // what each address the calls take is
-  const known = new Map([
-    [utils.getAddress(OMNIBRIDGE), "the OmniBridge"],
-    [utils.getAddress(XPNK), "xPNK"],
-  ]);
-  for (const { chainId, merkleRedeem, token } of seedings) {
-    const { name, token: symbol } = networkOf(chainId);
-    known.set(utils.getAddress(merkleRedeem), `${name}'s MerkleRedeem`);
-    known.set(utils.getAddress(token), symbol);
-  }
-  if (gnosis) known.set(utils.getAddress(gnosis.owner), "the Safe that seeds Gnosis, on Gnosis");
-  const shown = (type, name, value) => {
-    if (type === "address") return `${value} (${known.get(value) ?? "unknown"})`;
-    if (type === "uint256" && name !== "_week") return `${value} (${utils.formatEther(value)})`;
-    return value;
-  };
-  const unseeded = (seeding) => seeding !== undefined && seeding.status !== "seeded";
-  const amount = (seeding) => utils.formatEther(seeding.amount);
-  const done = (number, { week, chainId }) =>
-    `  [${number}] Week ${week} on ${networkOf(chainId).name} is already seeded with this exact root: nothing to sign.`;
-
   const lines = ["Execution Steps:"];
   if (plans.length) {
     lines.push(
-      "  Each Safe owner checks every call in Safe{Wallet} against a second person's verify-snapshot.js output, and",
+      "  Each Safe owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and",
       "  signs only if their device shows the hashes it prints, which are for the Safe's next nonce. If Safe{Wallet}",
-      "  gives the batch a later one, run verify-snapshot.js again once the transactions before it are executed."
+      "  gives the transaction a later one, run verify-snapshot.js again once the transactions before it are executed."
     );
   }
-  if (mainnet) {
-    if (unseeded(mainnet)) {
-      const total = unseeded(gnosis) ? mainnet.amount.add(gnosis.amount) : mainnet.amount;
+  [1, 100].forEach((chainId, i) => {
+    const seeding = seedings.find((candidate) => candidate.chainId === chainId);
+    if (!seeding) return;
+    const { name, token, shortName } = networkOf(chainId);
+    if (seeding.status === "seeded") {
       lines.push(
-        `  [Pre-req] The Safe holds at least ${utils.formatEther(total)} PNK on Ethereum` +
-          (unseeded(gnosis) ? `: ${amount(mainnet)} to seed, ${amount(gnosis)} to bridge` : "")
+        `  [${i + 1}] Week ${seeding.week} on ${name} is already seeded with this exact root: nothing to sign.`
       );
-    } else {
-      lines.push(done(1, mainnet));
+      return;
     }
-  }
-  const bridged = plans.some(({ bridges }) => bridges);
-  if (unseeded(gnosis) && !bridged) {
+    const { call, hashes, path } = plans.find((plan) => plan.seeding === seeding);
+    const { owner: safe, seeder, week, amount } = seeding;
+    const { contractMethod, contractInputsValues: values } = call.transaction;
+    const shown = (input, type) =>
+      type === "uint256" && input !== "_week"
+        ? `${values[input]} (${utils.formatEther(values[input])})`
+        : values[input];
     lines.push(
-      `  [Pre-req] The Safe holds at least ${amount(gnosis)} xPNK on Gnosis: the Safe's seeding of Ethereum's week ` +
-        "bridged it, and if anything else seeded that week, bridge it first: https://bridge.gnosischain.com/"
-    );
-  }
-  for (const { seeding, calls, hashes, path } of plans) {
-    const { chainId, owner: safe, seeder, week } = seeding;
-    const { shortName } = networkOf(chainId);
-    const signers = `the Safe ${utils.getAddress(safe)} (${seeder.threshold} of ${seeder.owners.length} owners sign)`;
-    lines.push(
-      chainId === 1
-        ? `  [1] Seed week ${week} on Ethereum${bridged ? " and bridge Gnosis's share" : ""}, as ${signers}:`
-        : `  [2] Seed week ${week} on Gnosis, as ${signers}. It can be signed now, and executed once ` +
-            (bridged ? `[1] has bridged the ${amount(gnosis)} PNK to it.` : "the Safe holds the xPNK."),
+      `  [Pre-req] The Safe holds at least ${utils.formatEther(
+        amount
+      )} ${token} on ${name}, approved to its MerkleRedeem`,
+      `  [${i + 1}] Seed week ${week} on ${name}, as the Safe ${utils.getAddress(safe)} (` +
+        `${seeder.threshold} of ${seeder.owners.length} owners sign):`,
       `      In its Transaction Builder, drag in ${path}, then Create batch and Send batch:`,
-      `      ${transactionBuilderLink(shortName, safe)}`
-    );
-    calls.forEach(({ to, transaction: { contractMethod, contractInputsValues } }, i) => {
-      lines.push(`      ${i + 1}. ${contractMethod.name}, on ${known.get(to) ?? "unknown"} ${to}`);
-      for (const { name: input, type } of contractMethod.inputs) {
-        lines.push(`           ${input}: ${shown(type, input, contractInputsValues[input])}`);
-      }
-    });
-    lines.push(
-      `      As its transaction ${seeder.nonce}, a delegatecall to MultiSendCallOnly ${MULTI_SEND_CALL_ONLY}:`,
+      `      ${transactionBuilderLink(shortName, safe)}`,
+      `      seedAllocations, on ${name}'s MerkleRedeem ${call.to}`,
+      ...contractMethod.inputs.map(({ name: input, type }) => `           ${input}: ${shown(input, type)}`),
+      `      As its transaction ${seeder.nonce}, a call to the MerkleRedeem:`,
       `           domain hash:  ${hashes.domainHash}`,
       `           message hash: ${hashes.messageHash}`,
       `           safeTxHash:   ${hashes.safeTxHash}`
     );
-  }
-  if (gnosis && !unseeded(gnosis)) lines.push(done(2, gnosis));
+  });
   return lines;
 }

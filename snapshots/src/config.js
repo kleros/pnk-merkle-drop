@@ -32,11 +32,6 @@ export const CHAINS = [
   },
 ];
 
-// How Gnosis's share reaches a Safe that seeds the drops: the OmniBridge's Ethereum side takes the PNK and has as
-// much xPNK, PNK on Gnosis, minted to the receiver there, which stPNK, the Gnosis drop's token, wraps 1:1.
-export const OMNIBRIDGE = "0x88ad09518695c6c3712AC10a214bE5109a655671"; // ForeignOmnibridge, on Ethereum
-export const XPNK = "0x37b60f4E9A31A64cCc0024dce7D0fD07eAA0F7B3"; // on Gnosis
-
 // KIP-86: Kleros Cooperative addresses excluded from supply and rewards
 // https://forum.kleros.io/t/kip-86-exclude-pnk-held-by-the-kleros-cooperative-from-kip-66/1423
 // Wallet balances can be manually cross-checked with DeBank bundle: https://debank.com/bundles/69929/accounts

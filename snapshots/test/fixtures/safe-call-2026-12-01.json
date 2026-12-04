@@ -1,0 +1,10 @@
+{
+  "source": "The treasury Safe's transaction 109 on Ethereum, executed in 0x0ff9f29c1af8589e316c678e054907fca1061902a6bfeca63c7dca057b2df21a (block 26535633) on 2026-12-01: a single call, the transfer of the month's PNK to the account that seeds the drops, which Safe{Wallet} sent as it is (operation 0). safeTxHash is the one the Safe's ExecutionSuccess event recorded, domainSeparator what its domainSeparator() returns.",
+  "chainId": 1,
+  "safe": "0x86eAD908FB5d6F900ff109C9e26f79300f99271A",
+  "nonce": 109,
+  "to": "0x93ED3FBe21207Ec2E8f2d3c3de6e058Cb73Bc04d",
+  "data": "0xa9059cbb00000000000000000000000028a81ec3045f079dcf051ba2f3280335d18144cc00000000000000000000000000000000000000000002c78817396a56d7240000",
+  "domainSeparator": "0x9e39b26329be5b95d8a4c05de1429a430e6c7334339a90c040e309dc38045a42",
+  "safeTxHash": "0x041b44c17b284a9fa6ca4d8824646146bfd343527ad5c7a25b65c1d460844b89"
+}

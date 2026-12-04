@@ -1,33 +1,15 @@
 import { constants, utils } from "ethers";
 
 /*
- * Transactions for a Safe to sign: the batch file Safe{Wallet}'s Transaction Builder imports, the Safe
- * transaction Safe{Wallet} makes of it, and the hashes its owners' devices show when they sign that, computed
- * here so that they can be held against what someone else's machine printed. src/seeding.js says which calls
- * seed a drop.
+ * Transactions for a Safe to sign: the batch file Safe{Wallet}'s Transaction Builder imports, and the hashes its
+ * owners' devices show when they sign the transaction Safe{Wallet} makes of it, computed here so that they can be
+ * held against what someone else's machine printed. src/seeding.js says what a seeding calls: a single call,
+ * which Safe{Wallet} sends as it is (operation 0, a call), with no MultiSend around it.
  */
-
-// Safe{Wallet} sends a batch of calls as one Safe transaction: a delegatecall to MultiSendCallOnly, whose
-// 1.4.1 deployment has this address on Ethereum and Gnosis (safe-global/safe-deployments). The treasury Safe's
-// own batch at nonce 108 on Ethereum went through it.
-export const MULTI_SEND_CALL_ONLY = "0x9641d764fc13c8B624c04430C7356C1C7C8102e2";
-const CALL = 0;
-const DELEGATECALL = 1;
-const multiSend = new utils.Interface(["function multiSend(bytes transactions)"]);
 
 // The methods a seeding calls, with the parameter names the Transaction Builder shows: only the types reach
 // the calldata.
 const METHODS = {
-  approve: [
-    ["address", "spender"],
-    ["uint256", "amount"],
-  ],
-  deposit: [["uint256", "_amount"]],
-  relayTokens: [
-    ["address", "token"],
-    ["address", "_receiver"],
-    ["uint256", "_value"],
-  ],
   seedAllocations: [
     ["uint256", "_week"],
     ["bytes32", "_merkleRoot"],
@@ -96,27 +78,6 @@ export const transactionBuilderLink = (shortName, safe) =>
   `https://app.safe.global/apps/open?safe=${shortName}:${utils.getAddress(safe)}` +
   `&appUrl=${encodeURIComponent("https://apps-portal.safe.global/tx-builder")}`;
 
-/**
- * The Safe transaction Safe{Wallet} makes of a batch of calls: a delegatecall to MultiSendCallOnly.multiSend,
- * whose argument packs each call as operation 0 (a call), to, value, data length and data.
- */
-export function safeTransaction(calls) {
-  if (calls.length < 2) throw new Error("Only a batch of calls goes through MultiSendCallOnly, not a single call");
-  const packed = utils.hexConcat(
-    calls.map(({ to, data }) =>
-      utils.solidityPack(
-        ["uint8", "address", "uint256", "uint256", "bytes"],
-        [CALL, to, 0, utils.hexDataLength(data), data]
-      )
-    )
-  );
-  return {
-    to: MULTI_SEND_CALL_ONLY,
-    data: multiSend.encodeFunctionData("multiSend", [packed]),
-    operation: DELEGATECALL,
-  };
-}
-
 const SAFE_TX = {
   SafeTx: [
     { name: "to", type: "address" },
@@ -133,18 +94,18 @@ const SAFE_TX = {
 };
 
 /**
- * What a Safe owner's device shows when signing a transaction of the Safe: the EIP-712 domain and message
- * hashes, and the safeTxHash they make, which Safe{Wallet} shows too. The gas and refund fields are 0, as
- * Safe{Wallet} leaves them: the treasury Safe's transactions 105 to 109 on Ethereum had them so, and their
+ * What a Safe owner's device shows when signing a single call the Safe makes, with no value: the EIP-712 domain
+ * and message hashes, and the safeTxHash they make, which Safe{Wallet} shows too. The gas and refund fields are 0,
+ * as Safe{Wallet} leaves them: the treasury Safe's transactions 105 to 109 on Ethereum had them so, and their
  * hashes come out as the Safe recorded them.
  */
-export function safeTxHashes({ chainId, safe, to, data, operation, nonce }) {
+export function safeTxHashes({ chainId, safe, to, data, nonce }) {
   const domain = { chainId, verifyingContract: utils.getAddress(safe) };
   const message = {
     to,
     value: 0,
     data,
-    operation,
+    operation: 0,
     safeTxGas: 0,
     baseGas: 0,
     gasPrice: 0,

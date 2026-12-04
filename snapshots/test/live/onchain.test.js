@@ -2,11 +2,10 @@ import assert from "assert/strict";
 import { readFileSync } from "fs";
 import { describe, it } from "node:test";
 import { BigNumber, Contract, constants } from "ethers";
-import { CHAINS, KIP_86_LP_POOLS, OMNIBRIDGE, XPNK } from "../../src/config.js";
+import { CHAINS, KIP_86_LP_POOLS } from "../../src/config.js";
 import { fetchJson } from "../../src/helpers/fetch-json.js";
 import { IPFS_GATEWAY } from "../../src/helpers/published-snapshots.js";
 import { assertClaimableOnChain, claimLeaf, verifyMerkleProof } from "../../src/invariants.js";
-import { MULTI_SEND_CALL_ONLY } from "../../src/safe.js";
 import { providers } from "./providers.js";
 
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
@@ -42,26 +41,6 @@ describe("the contracts the run relies on", () => {
         );
         assert.equal((await contract.poolManager()).toLowerCase(), lp.address.toLowerCase(), peripheral);
       }
-    }
-  });
-
-  it("has a Safe's seeding bridge PNK as the xPNK stPNK wraps, and batch it through MultiSendCallOnly", async () => {
-    const [mainnet, gnosis] = CHAINS;
-    const foreign = new Contract(
-      OMNIBRIDGE,
-      ["function mediatorContractOnOtherSide() view returns (address)"],
-      providers[1]
-    );
-    const home = new Contract(
-      await foreign.mediatorContractOnOtherSide(),
-      ["function bridgedTokenAddress(address) view returns (address)"],
-      providers[100]
-    );
-    assert.equal((await home.bridgedTokenAddress(mainnet.token)).toLowerCase(), XPNK.toLowerCase());
-    const stPnk = new Contract(gnosis.token, ["function xPinakion() view returns (address)"], providers[100]);
-    assert.equal((await stPnk.xPinakion()).toLowerCase(), XPNK.toLowerCase());
-    for (const chainId of [1, 100]) {
-      assert.notEqual(await providers[chainId].getCode(MULTI_SEND_CALL_ONLY), "0x", `chain ${chainId}`);
     }
   });
 

@@ -307,7 +307,7 @@ const SAFE_ABI = [
  * Checks who seeds a chain's drop: the MerkleRedeem's owner, as seedAllocations only takes a drop from its
  * owner, has to be the `owner` in config.js. An account with no code seeds it on the seeding page; a Safe has
  * its owners sign the seeding as a Safe transaction (see src/safe.js), which is only built for Safe 1.4.1, the
- * version the transaction's MultiSendCallOnly is deployed for.
+ * version the treasury Safe runs and its transaction hashes were checked against.
  *
  * @returns {Promise<{ kind: "account" } | { kind: "safe", threshold: number, owners: string[], nonce: number }>}
  *   For a Safe, its owners, how many of them sign, and the nonce of its next transaction.
