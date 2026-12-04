@@ -31,8 +31,8 @@ permissions:
 
 jobs:
   snapshot:
-    # Only master's reviewed code runs with these secrets and publishes.
-    if: github.repository == 'kleros/pnk-merkle-drop' && github.ref == 'refs/heads/master'
+    # never on a fork
+    if: github.repository == 'kleros/pnk-merkle-drop'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -41,6 +41,16 @@ jobs:
         # tee` would report tee's exit code and a failed run would go green.
         shell: bash
     steps:
+      # What a run publishes is made by master's reviewed code, so a dispatch from another branch or a tag
+      # fails here and says why, where a job-level condition would skip the job without a word. It doesn't
+      # keep the secrets from other branches: repository secrets reach every branch's workflows.
+      - name: Check the branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Dispatch the workflow from master, not $GITHUB_REF"
+            exit 1
+          fi
+
       # The secrets are given only to the steps that use them, as in snapshots-tests.yml, not to the
       # dependency install, which runs third-party code (yarn packs the git dependencies from source).
       - name: Check required secrets
@@ -89,6 +99,18 @@ jobs:
       - name: Build the merkle-tree workspace
         run: yarn workspace @kleros/merkle-tree run build:commonjs
 
+      # The live suite comes first, as in a local run (see "Usage" in snapshots/README.md): it checks the
+      # two things the run can't check itself, that no KIP-86 source has gone missing from the configuration
+      # and that the RPCs still answer the eth_call state overrides the run's checks rely on.
+      - name: Run the live tests
+        working-directory: snapshots
+        timeout-minutes: 15
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+        run: yarn test:live
+
       # cli.js checks the period itself (the format, that it is over, that the published index doesn't
       # list it already unless forced) before it reads anything, and stops before publishing on any
       # check that fails (see "Safety checks" in snapshots/README.md).
@@ -114,8 +136,8 @@ jobs:
           if [ "$FORCE" = "true" ]; then args+=("--force"); fi
           node cli.js "${args[@]}" 2>&1 | tee run.log
 
-      # The files the run wrote and pinned: the snapshots, and the Transaction Builder batches when a
-      # Safe seeds them. A successful run without them is wrong, so a missing file fails it.
+      # The files the run wrote: the snapshots it pinned, and the Transaction Builder batches when a Safe
+      # seeds them. cli.js only succeeds once it has written them all, so finding none fails the run.
       - uses: actions/upload-artifact@v7
         if: steps.generate.outcome == 'success'
         with:

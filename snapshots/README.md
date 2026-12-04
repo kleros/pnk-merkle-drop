@@ -181,14 +181,14 @@ The run ends with everything needed to make the drop claimable:
 
 ## Automation
 
-The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `cli.js` with
-master's code and the repository's secrets when someone dispatches it (Actions → Monthly Snapshot →
-Run workflow) with the period, usually the month that just closed; `lastamount` and `force` are the
-escape hatches above. The run's page shows what `cli.js` reported from `[1/4]` on, KIP-86 figures,
-reward and IPFS URLs included, and keeps the snapshot files, and a Safe's batch files, for 90 days.
-It leaves out the execution steps, which stay in the log: they are signed from what
-`verify-snapshot.js` prints on a second person's machine (see [Signing](#signing)). Seeding and the
-kleros/court PR above stay manual.
+The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `yarn test:live` and
+then `cli.js`, as a local run does, with master's code and the repository's secrets, when someone
+dispatches it from master (Actions → Monthly Snapshot → Run workflow) with the period, usually the
+month that just closed; `lastamount` and `force` are the escape hatches above. The run's page shows
+what `cli.js` reported from `[1/4]` on, KIP-86 figures, reward and IPFS URLs included, and keeps the
+snapshot files, and a Safe's batch files, for 90 days. It leaves out the execution steps, which stay
+in the log: they are signed from what `verify-snapshot.js` prints on a second person's machine (see
+[Signing](#signing)). Seeding and the kleros/court PR above stay manual.
 
 It has no schedule, on purpose: the run is the first of the steps someone takes that day anyway,
 and a schedule fails silently. GitHub disables a public repository's scheduled workflows after 60
