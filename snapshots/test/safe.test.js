@@ -179,10 +179,12 @@ describe("seeding from a Safe", () => {
   it("prints the call the way the Builder shows it, with what the Safe has to hold, under its link and file", () => {
     const lines = executionSteps([ethereum, xdai], { period });
     // once, above the steps: what the hashes are checked against, and that they are only good for one nonce
-    assert.deepEqual(lines.slice(0, 4), [
+    assert.deepEqual(lines.slice(0, 6), [
       "Execution Steps:",
-      "  Each Safe owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and",
-      "  signs only if their device shows the hashes it prints, which are for the Safe's next nonce. If Safe{Wallet}",
+      "  Each owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and signs only",
+      "  if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that shows",
+      '  the fields, its data and nonce). The last owner to sign chooses "No, later": executing at once would approve it',
+      "  without these hashes. Then any owner executes it. The hashes are for the Safe's next nonce: if Safe{Wallet}",
       "  gives the transaction a later one, run verify-snapshot.js again once the transactions before it are executed.",
     ]);
     assert.deepEqual(steps(lines), [
@@ -192,16 +194,23 @@ describe("seeding from a Safe", () => {
       `  [2] Seed week 64 on Gnosis, as the Safe ${SAFE} (3 of 7 owners sign):`,
     ]);
     const first = lines.indexOf(steps(lines)[1]);
-    assert.deepEqual(lines.slice(first + 1, first + 10), [
+    assert.deepEqual(lines.slice(first + 1, first + 12), [
       "      In its Transaction Builder, drag in .cache/safe-ethereum-2026-11.json, then Create batch and Send batch:",
       `      https://app.safe.global/apps/open?safe=eth:${SAFE}&appUrl=https%3A%2F%2Fapps-portal.safe.global%2Ftx-builder`,
       `      seedAllocations, on Ethereum's MerkleRedeem ${utils.getAddress(mainnet.merkleRedeem)}`,
       "           _week: 69",
       `           _merkleRoot: ${ethereum.root}`,
       "           _totalAllocation: 2754101425474972269659722 (2754101.425474972269659722)",
-      "      As its transaction 110, a call to the MerkleRedeem:",
+      "      As its transaction 110, a call to the MerkleRedeem with no value:",
+      // what a device that shows the transaction's fields shows as its data: seedAllocations (4cd488ab), then
+      // the week, the root and the amount, a word each
+      "           data:         0x4cd488ab" +
+        "0000000000000000000000000000000000000000000000000000000000000045" +
+        "ac9372b1dbac9641b364f1ffacc074e9cc791489ac66fdfac70fefb007fbf1d1" +
+        "000000000000000000000000000000000000000000024734232f16c1a6a7c64a",
       `           domain hash:  ${expected[1].domainHash}`,
       `           message hash: ${expected[1].messageHash}`,
+      `           safeTxHash:   ${expected[1].safeTxHash}`,
     ]);
     assert.ok(
       lines.includes(

@@ -240,9 +240,13 @@ function safeExecutionSteps(seedings, period) {
   const plans = safeSeedings(seedings, period);
   const lines = ["Execution Steps:"];
   if (plans.length) {
+    // Safe{Wallet} offers the owner whose signature completes the threshold to execute the transaction at once,
+    // which approves it on-chain (a pre-validated signature) through an execTransaction their device shows instead.
     lines.push(
-      "  Each Safe owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and",
-      "  signs only if their device shows the hashes it prints, which are for the Safe's next nonce. If Safe{Wallet}",
+      "  Each owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and signs only",
+      "  if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that shows",
+      '  the fields, its data and nonce). The last owner to sign chooses "No, later": executing at once would approve it',
+      "  without these hashes. Then any owner executes it. The hashes are for the Safe's next nonce: if Safe{Wallet}",
       "  gives the transaction a later one, run verify-snapshot.js again once the transactions before it are executed."
     );
   }
@@ -273,7 +277,8 @@ function safeExecutionSteps(seedings, period) {
       `      ${transactionBuilderLink(shortName, safe)}`,
       `      seedAllocations, on ${name}'s MerkleRedeem ${call.to}`,
       ...contractMethod.inputs.map(({ name: input, type }) => `           ${input}: ${shown(input, type)}`),
-      `      As its transaction ${seeder.nonce}, a call to the MerkleRedeem:`,
+      `      As its transaction ${seeder.nonce}, a call to the MerkleRedeem with no value:`,
+      `           data:         ${call.data}`,
       `           domain hash:  ${hashes.domainHash}`,
       `           message hash: ${hashes.messageHash}`,
       `           safeTxHash:   ${hashes.safeTxHash}`

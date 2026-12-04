@@ -24,7 +24,7 @@ describe("the contracts the run relies on", () => {
     }
   });
 
-  it("has each chain's MerkleRedeem owned by the account the signing commands sign from", async () => {
+  it("has each chain's MerkleRedeem owned by the `owner` in config.js, who seeds it", async () => {
     for (const chain of CHAINS) {
       const merkleRedeem = new Contract(chain.merkleRedeem, MERKLE_REDEEM_ABI, providers[chain.chainId]);
       assert.equal((await merkleRedeem.owner()).toLowerCase(), chain.owner.toLowerCase(), `chain ${chain.chainId}`);
