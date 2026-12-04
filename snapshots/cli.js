@@ -83,9 +83,9 @@ const argv = yargs(hideBin(process.argv))
   .epilogue("The RPC URLs and the Filebase token are read from the .env file. Check .env.example.")
   .option("period", {
     description:
-      "The period to generate, as YYYY-MM. Defaults to the previous calendar month, which is " +
-      "resolved when the run starts — pass it explicitly to pin the period of a run that might " +
-      "cross a month boundary, or to regenerate an older one.",
+      "The period to generate, as YYYY-MM. Defaults to the calendar month before the run, " +
+      "resolved when it starts. Pass it to regenerate an older period, or to run the one decided " +
+      "before the run started, as the monthly workflow does.",
   })
   .option("lastamount", {
     description:

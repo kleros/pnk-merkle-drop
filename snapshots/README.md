@@ -68,10 +68,10 @@ Usage: cli.js [--period={YYYY-MM}] [--lastamount={n}] [--force]
 Options:
   --help        Show help                                              [boolean]
   --version     Show version number                                    [boolean]
-  --period      The period to generate, as YYYY-MM. Defaults to the previous
-                calendar month, which is resolved when the run starts —
-                pass it explicitly to pin the period of a run that might
-                cross a month boundary, or to regenerate an older one.  [string]
+  --period      The period to generate, as YYYY-MM. Defaults to the calendar
+                month before the run, resolved when it starts. Pass it to
+                regenerate an older period, or to run the one decided
+                before the run started, as the monthly workflow does.   [string]
   --lastamount  The amount of tokens, in wei, that were distributed in the
                 last period. Defaults to the sum read back from all of the
                 last period's published snapshots.                      [string]
@@ -81,11 +81,12 @@ Options:
                                                       [boolean] [default: false]
 ```
 
-`--period` matters whenever the run and the period it is for can disagree. A run started late on
-the last day of a month but reaching the reward calculation after midnight would otherwise
-generate the wrong month, and re-running a failed job weeks later would generate whichever month
-the clock implies rather than the one the original attempt was for. It also refuses a period that
-has not finished yet, or one before the September 2025 anchor the reward schedule counts from.
+`--period` pins the period instead of taking it from the calendar when the run starts: to
+regenerate an older one, or to run the one decided beforehand, as the [workflow](#automation) does.
+It resolves the period once, from when its run was created, checks it isn't generated already, and
+only then starts `cli.js` with it, so a run that starts late, or a re-run in a later month, still
+generates the period it was for. `--period` also refuses a period that has not finished yet, or
+one before the September 2025 anchor the reward schedule counts from.
 
 ## The reward formula
 
@@ -144,11 +145,11 @@ so with `--lastamount` the run doesn't check the stake, and says so.
 
 ## Re-run protection
 
-A run only decides _when_ it happens — the period it generates is derived from the calendar, so
-accidentally running twice in the same month regenerates a period that has already been published
-and seeded on-chain. Every chain read is pinned to the period's last block, and a run aborts rather
-than use a subgraph that hasn't indexed past the period, so the amounts come out the same — but the
-drop would still end up seeded twice.
+A run only decides _when_ it happens — unless `--period` pins it, the period it generates is derived
+from the calendar, so accidentally running twice in the same month regenerates a period that has
+already been published and seeded on-chain. Every chain read is pinned to the period's last block,
+and a run aborts rather than use a subgraph that hasn't indexed past the period, so the amounts come
+out the same — but the drop would still end up seeded twice.
 To catch this, the run aborts if the index already lists a snapshot of the period it is about to
 generate, for any chain. To bypass the check (e.g. redoing a bad run on purpose):
 
@@ -233,8 +234,9 @@ computed can't be right:
   that the contract's own MerkleProof accepts, under a root that commits to exactly those claims;
   and the chains' drops split the reward. Then on-chain: the previous week is seeded and this one
   isn't (or already holds this exact root), the chain's MerkleRedeem distributes the chain's token,
-  and the deployed MerkleRedeem accepts every claim, through an `eth_call` that writes the root into
-  the week's storage slot.
+  the deployed MerkleRedeem accepts every claim, through an `eth_call` that writes the root into
+  the week's storage slot, and its owner is the `owner` in `config.js`, an account or a Safe 1.4.1
+  (see [Seeding from a Safe](#seeding-from-a-safe)).
 
 The checks are in [`src/invariants.js`](src/invariants.js). What none of them can catch is a new
 kind of Cooperative position the run doesn't look for at all (the DeBank cross-check is still the
@@ -337,10 +339,9 @@ call does:
 - **Gnosis**: approve the bridged xPNK to stPNK, `deposit` it into stPNK, then approve and
   `seedAllocations` Gnosis's drop.
 
-Each batch approves exactly what it spends, so nothing is left approved, which PNK needs: a MiniMe
-token, it refuses to change an allowance that isn't 0. Gnosis's share is bridged in the transaction that
-seeds Ethereum, so once Ethereum's week is seeded it isn't bridged again, and the batches are only made
-from both chains' files of the period.
+Each batch approves exactly what it spends, so it leaves the Safe with no allowance behind. Gnosis's
+share is bridged in the transaction that seeds Ethereum, so once Ethereum's week is seeded it isn't
+bridged again, and the batches are only made from both chains' files of the period.
 
 An owner opens the Safe's Transaction Builder from the printed link, drags in the chain's batch file,
 then Create batch and Send batch. The owners check every call Safe{Wallet} shows against a second
@@ -359,10 +360,12 @@ without using up the nonce.
    data, `F2FDE38B` and then the Safe's address after 12 zero bytes.
 2. Set `owner` in `src/config.js` to the Safe, on both chains.
 
-Until both are done, the run stops before publishing anything. The Safe has to have the same address
-and owners on Gnosis, where the Ethereum batch bridges to. Whoever owns a MerkleRedeem can seed a root
-that pays out everything still unclaimed in it: with a Safe, that takes its threshold of owners rather
-than one key.
+Between the two, while the owner on-chain and the one in `config.js` differ, runs stop before
+publishing anything. The Ethereum batch bridges Gnosis's share to the `owner` that `config.js` gives
+Gnosis. When that is the same address as on Ethereum, it has to be a Safe with the same owners on
+Gnosis too: an address can be a Safe on both chains with different owners. Whoever owns a
+MerkleRedeem can seed a root that pays out everything still unclaimed in it: with a Safe, that takes
+its threshold of owners rather than one key.
 
 ## Tests
 
@@ -411,10 +414,11 @@ yarn test:live   # reads the chains through the RPC URLs in .env, about 20 secon
 ## Implementation Details
 
 **Note:** this section describes how stakes were originally collected, and the `.cache` leveldb it
-introduced. The current run gets its event timestamps from the stake subgraphs instead
-(`src/create-snapshot-from-block-limits.js`) and only uses a handful of binary-searched block
-lookups, none of them cached — the leveldb is left over from `src/create-snapshot.js`, which
-nothing imports any more. A fresh checkout is not meaningfully slower than a warm one.
+introduced. The current run (`src/create-snapshot-from-block-limits.js`) needs no event timestamps:
+it finds the period's first and last blocks with a handful of binary-searched block lookups, none of
+them cached, reads the stake events between them from the stake subgraphs, and weights each stake by
+the blocks it lasted. The leveldb is left over from `src/create-snapshot.js`, which nothing imports
+any more, so a fresh checkout is not meaningfully slower than a warm one.
 
 The algorithm to generate the average stakes for the period requires the events being associated with a timestamp.
 

@@ -5,10 +5,10 @@ import { BigNumber } from "ethers";
  * after it, the previous period's first instant, the KIP-66 staking target and the week each chain's drop is
  * seeded as.
  *
- * Left to itself the period is the calendar month before the run, decided the moment the run starts — so a
- * run that crosses midnight UTC on the 1st generates a different period than the one it was started for,
- * silently. Callers that cannot tolerate that (a scheduled run, a re-run days later) pin it instead. Both
- * paths resolve to the period's month and derive everything from that, so they cannot drift apart.
+ * Left to itself the period is the calendar month before the run, decided the moment the run starts. Callers
+ * that decided the period beforehand, as the monthly workflow does before it checks and starts the run, or
+ * that regenerate an older one, pin it instead. Both paths resolve to the period's month and derive
+ * everything from that, so they cannot drift apart.
  *
  * @param {string} [period] The period to generate, as `YYYY-MM`. Defaults to the month before `now`.
  * @param {Date} [now] When the run happens.

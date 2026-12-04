@@ -194,8 +194,8 @@ function seededBySafe(seedings) {
 /**
  * The Safe transactions that seed a period's drops, one for each chain with a week left to seed. Ethereum's
  * seeds its drop and bridges Gnosis's share to the Safe that seeds Gnosis; Gnosis's, once that has arrived,
- * wraps it into stPNK and seeds Gnosis's drop. Each approves exactly what it spends, which PNK needs: a MiniMe
- * token, it refuses to change an allowance that isn't 0. Gnosis's share is bridged in the same transaction that
+ * wraps it into stPNK and seeds Gnosis's drop. Each approves exactly what it spends, so it leaves the Safe with
+ * no allowance behind. Gnosis's share is bridged in the same transaction that
  * seeds Ethereum, so once Ethereum's week is seeded it isn't bridged again, and the transactions are only built
  * from both chains' seedings: from Ethereum's alone, Gnosis's share would never be bridged.
  */
