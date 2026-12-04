@@ -330,6 +330,8 @@ yarn test:live   # reads the chains through the RPC URLs in .env, about 20 secon
   is refused while the subgraph lags behind the period or reports indexing errors.
 - `test/stake-averaging.test.js`, `test/reward.test.js` and `test/merkle.test.js` pin the averaging,
   the formula and the merkle tree, the last one against the contract's own leaf and proof rules.
+  `test/period.test.js` pins the period a run generates, by default and with `--period`, and the
+  weeks and target it derives from it.
 - `test/config.test.js` pins `KIP_86_EXCLUDED_ADDRESSES` to the list in the KIP. Changing it takes a
   KIP, and means changing the test too, citing it.
 - `test/kip86-helpers.test.js` runs the exclusion helpers against fake contracts that only answer at

@@ -15,6 +15,7 @@ import {
   scheduledTarget,
   verifyMerkleProof,
 } from "../src/invariants.js";
+import { periodDates } from "../src/period.js";
 import { FakeChain, Revert } from "./support/fake-chain.js";
 import { buildSnapshot } from "./support/snapshot.js";
 
@@ -241,11 +242,11 @@ describe("reward", () => {
   });
 
   it("agrees with the floating-point target the run computes, for every period", () => {
-    // what getDatesAndPeriod in cli.js computes, so the check can't stop a correct run in some later month
+    // the target the run takes from periodDates, so the check can't stop a correct run in some later month
+    const later = new Date(Date.UTC(2100, 0, 1));
     for (let periods = 0; periods < 300; periods++) {
-      const floating = Math.floor(Math.min(33 + 0.2 * periods, 50) * 1e7);
       const period = new Date(Date.UTC(2025, 8 + periods, 1)).toISOString().slice(0, 7);
-      assert.equal(scheduledTarget(period).toNumber(), floating, period);
+      assert.equal(scheduledTarget(period).toString(), periodDates(period, later).target.toString(), period);
     }
   });
 });
