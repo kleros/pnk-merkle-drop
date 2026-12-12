@@ -1,5 +1,7 @@
 import { BigNumber, Contract, constants, utils } from "ethers";
 import { retry } from "./helpers/retry.js";
+// only for the name of each chain's token, in what safeSeedingReadiness reports
+import { networkOf } from "./seeding.js";
 
 /*
  * Invariants a run has to satisfy before anything leaves this machine. Each check re-derives what it
@@ -293,7 +295,14 @@ const MERKLE_REDEEM_ABI = [
   "function owner() view returns (address)",
   "function token() view returns (address)",
   "function weekMerkleRoots(uint256) view returns (bytes32)",
+  "function merkleRoots(uint256, uint256) view returns (bytes32[])",
   "function verifyClaim(address, uint256, uint256, bytes32[]) view returns (bool)",
+  "function seedAllocations(uint256, bytes32, uint256)",
+];
+
+const ERC20_ABI = [
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address, address) view returns (uint256)",
 ];
 
 const SAFE_ABI = [
@@ -355,20 +364,22 @@ const MULTICALL3_ABI = [
 
 /**
  * Checks the week a chain's drop would be seeded as against the chain's MerkleRedeem: the contract
- * distributes the chain's token, the previous week is seeded, and this one either isn't yet or already
- * holds this exact root. The week number comes from the calendar, and the Court frontend reads a
- * snapshot's position in snapshots.json as its week, so a run that is a period off, or comes before the
- * previous drop was seeded, would otherwise only show once a juror's claim failed.
+ * distributes the chain's token, the previous week is seeded, no earlier week holds this root, and this
+ * one either isn't yet or already holds this exact root. The week number comes from the calendar, and the
+ * Court frontend reads a snapshot's position in snapshots.json as its week, so a run that is a period off,
+ * or comes before the previous drop was seeded, would otherwise only show once a juror's claim failed.
  *
  * @returns {Promise<"unseeded" | "seeded">} "seeded" when the week already holds this root, as when a
  *   seeded period is regenerated with --force.
  */
 export async function assertSeedingWeek({ provider, chainId, merkleRedeem, token, week, root }) {
   const contract = new Contract(merkleRedeem, MERKLE_REDEEM_ABI, provider);
-  const [distributed, previous, current] = await Promise.all([
+  const [distributed, previous, current, earlier] = await Promise.all([
     retry(() => contract.token()),
     retry(() => contract.weekMerkleRoots(week - 1)),
     retry(() => contract.weekMerkleRoots(week)),
+    // the roots of weeks 0 to week - 1, in one call
+    retry(() => contract.merkleRoots(0, week - 1)),
   ]);
   check(
     distributed.toLowerCase() === token.toLowerCase(),
@@ -378,6 +389,13 @@ export async function assertSeedingWeek({ provider, chainId, merkleRedeem, token
     previous !== constants.HashZero,
     `Chain ${chainId}: week ${week - 1} has no root in MerkleRedeem ${merkleRedeem}. Seed the previous period ` +
       `before this one, or the week number ${week} is wrong`
+  );
+  // seeded again under another week, a root would pay its claims a second time
+  const seededAs = earlier.findIndex((seeded) => seeded.toLowerCase() === root.toLowerCase());
+  check(
+    seededAs === -1,
+    `Chain ${chainId}: week ${seededAs} of MerkleRedeem ${merkleRedeem} is already seeded with root ${root}: ` +
+      "seeded again, it would pay its claims twice"
   );
   if (current === constants.HashZero) return "unseeded";
   check(
@@ -436,4 +454,136 @@ export async function assertClaimableOnChain({ provider, chainId, merkleRedeem, 
   // every claim, not just the ones the loop reached
   check(accepted === claims.length, `Chain ${chainId}: only ${accepted} of ${claims.length} claims were simulated`);
   return accepted;
+}
+
+// The node's answer to an eth_call that reverted: its JSON-RPC error, when that is code 3 or its message or data says
+// it reverted. ethers' JsonRpcProvider fails with it as the error's `error` when the node answers with HTTP 200, and
+// with it in the JSON of the error's `body` when it answers with another status; its WebSocketProvider fails with the
+// whole answer as the error's `response`. Any other failure, such as an HTTP error, a timeout or another JSON-RPC
+// error, is the RPC's.
+function revertOf(error) {
+  const answer = error?.error ?? [error?.body, error?.response].map(jsonRpcErrorOf).find(Boolean);
+  return answer && (answer.code === 3 || /revert/i.test(`${answer.message} ${answer.data}`)) ? answer : undefined;
+}
+
+// The `error` of a JSON-RPC answer given as text, if the text is one.
+function jsonRpcErrorOf(text) {
+  try {
+    return JSON.parse(text).error;
+  } catch (error) {
+    return undefined;
+  }
+}
+
+// What a revert says: the reason a require() gave it, ABI-encoded as Error(string), or else the node's message.
+function reasonOf({ message, data }) {
+  if (/^0x08c379a0/i.test(data)) {
+    try {
+      return utils.defaultAbiCoder.decode(["string"], utils.hexDataSlice(data, 4))[0];
+    } catch (error) {
+      // not a string after all: the node's message instead
+    }
+  }
+  return message;
+}
+
+/**
+ * Whether a Safe can seed a chain's week now: it holds the amount, has approved the MerkleRedeem to take it, and
+ * seedAllocations succeeds when simulated from it at the latest block. Until then the seeding can't be executed
+ * (GS013), and once signed it holds up the Safe's queue at its nonce: anything the Safe has to send first, such as its
+ * wrap or an approval, then has to take that nonce in its place, and the seeding is signed again after it. Unlike the
+ * checks above, it doesn't throw for what the Safe lacks, only when the RPC keeps failing.
+ *
+ * @returns {Promise<{ balance: BigNumber, allowance: BigNumber, problem: string | null, kind: string | null }>} What
+ *   the Safe holds and has approved to the MerkleRedeem, and what keeps it from seeding, or null when nothing does, of
+ *   the kind "funds" when the Safe holds or has approved less than the amount, else "reverts" when the simulated
+ *   seeding reverts, or "answer" when it answers anything but 0x: funding the Safe only fixes the first.
+ */
+export async function safeSeedingReadiness({ provider, chainId, token, merkleRedeem, safe, week, root, amount }) {
+  const erc20 = new Contract(token, ERC20_ABI, provider);
+  const data = new utils.Interface(MERKLE_REDEEM_ABI).encodeFunctionData("seedAllocations", [week, root, amount]);
+  // Sent as JSON-RPC: ethers' call() answers "0x", as if the seeding had succeeded, for a revert some nodes give as
+  // "0x". A revert is the node's answer, so only another failure is tried again.
+  const simulate = () =>
+    provider.send("eth_call", [{ from: safe, to: merkleRedeem, data, value: "0x0" }, "latest"]).then(
+      (answer) => ({ answer }),
+      (error) => {
+        const reverted = revertOf(error);
+        if (!reverted) throw error;
+        return { reverted };
+      }
+    );
+  const [balance, allowance, { answer, reverted }] = await Promise.all([
+    retry(() => erc20.balanceOf(safe)),
+    retry(() => erc20.allowance(safe, merkleRedeem)),
+    retry(simulate),
+  ]);
+
+  const { token: symbol } = networkOf(chainId);
+  const short = [
+    balance.lt(amount) && `holds ${utils.formatEther(balance)} ${symbol}`,
+    allowance.lt(amount) && `has approved ${utils.formatEther(allowance)} ${symbol} to MerkleRedeem ${merkleRedeem}`,
+  ].filter(Boolean);
+  if (short.length) {
+    const problem =
+      `Chain ${chainId}: the Safe ${safe} ${short.join(" and ")}, less than the ${utils.formatEther(amount)} ` +
+      `${symbol} that seeding week ${week} takes`;
+    return { balance, allowance, problem, kind: "funds" };
+  }
+  if (reverted) {
+    const problem =
+      `Chain ${chainId}: seeding week ${week} reverts when simulated from the Safe ${safe} ` +
+      `(${reasonOf(reverted)})`;
+    return { balance, allowance, problem, kind: "reverts" };
+  }
+  if (answer !== "0x") {
+    const problem = `Chain ${chainId}: seeding week ${week} returns ${answer} when simulated from the Safe ${safe}, not 0x`;
+    return { balance, allowance, problem, kind: "answer" };
+  }
+  return { balance, allowance, problem: null, kind: null };
+}
+
+// 2^255 wei and up is the "unlimited" approval wallets offer, which the seeding page shows as such too
+const UNLIMITED = BigNumber.from(2).pow(255);
+
+/**
+ * The check cli.js and verify-snapshot.js make of what pays for a chain's seeding, and the line they print about it.
+ * There is none when an account seeds the week, which the seeding page checks itself, or the week is seeded already.
+ * Otherwise it is whether the Safe can pay for it (see safeSeedingReadiness), with the line: ✓ with what the Safe holds
+ * and has approved, or ⚠ with what keeps it from seeding, which verify-snapshot.js stops on.
+ *
+ * @param {Object} options
+ * @param {Object} options.chain The chain, of CHAINS, whose `owner` seeds the week.
+ * @param {Object} options.seeder What assertSeeder found the owner to be.
+ * @param {"seeded" | "unseeded"} options.status What assertSeedingWeek found the week to be.
+ * @returns {Promise<null | { problem: string | null, kind: string | null, line: string }>} What safeSeedingReadiness
+ *   found, with the line, or null when no Safe pays for the seeding.
+ */
+export async function safeReadinessReport({ provider, chain, seeder, status, week, root, amount }) {
+  if (seeder.kind !== "safe" || status === "seeded") return null;
+  const { chainId, token, merkleRedeem, owner: safe } = chain;
+  const { balance, allowance, problem, kind } = await safeSeedingReadiness({
+    provider,
+    chainId,
+    token,
+    merkleRedeem,
+    safe,
+    week,
+    root,
+    amount,
+  });
+  if (problem) {
+    // funding the Safe doesn't fix a seeding that reverts for another reason
+    const advice = kind === "funds" ? "" : "find out why, as ";
+    return { problem, kind, line: `  ⚠ ${problem}: ${advice}verify-snapshot.js stops until that is fixed` };
+  }
+  const { token: symbol } = networkOf(chainId);
+  const approved = allowance.gte(UNLIMITED) ? "an unlimited amount" : `${utils.formatEther(allowance)} ${symbol}`;
+  return {
+    problem,
+    kind,
+    line:
+      `  ✓ Chain ${chainId}: the Safe ${safe} holds ${utils.formatEther(balance)} ${symbol} and has approved ` +
+      `${approved}, and seeding week ${week} succeeds when simulated from it`,
+  };
 }

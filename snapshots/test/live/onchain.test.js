@@ -5,10 +5,12 @@ import { BigNumber, Contract, constants } from "ethers";
 import { CHAINS, KIP_86_LP_POOLS } from "../../src/config.js";
 import { fetchJson } from "../../src/helpers/fetch-json.js";
 import { IPFS_GATEWAY } from "../../src/helpers/published-snapshots.js";
-import { assertClaimableOnChain, claimLeaf, verifyMerkleProof } from "../../src/invariants.js";
+import { assertClaimableOnChain, claimLeaf, safeSeedingReadiness, verifyMerkleProof } from "../../src/invariants.js";
 import { providers } from "./providers.js";
 
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
+// the treasury Safe, which the drops are to be handed to (see "Seeding from a Safe" in the README)
+const TREASURY_SAFE = "0x86eAD908FB5d6F900ff109C9e26f79300f99271A";
 const MERKLE_REDEEM_ABI = [
   "function owner() view returns (address)",
   "function token() view returns (address)",
@@ -97,6 +99,29 @@ describe("the August 2026 drop against the deployed MerkleRedeem", () => {
           assert.equal(verifyMerkleProof(claim.proof, published.root, claimLeaf(address, value)), contract);
         }
       }
+    });
+
+    it(`has its seeding, simulated from the treasury Safe, answered with the revert the run reads, on chain ${chainId}`, async () => {
+      // How the RPC answers a call from a contract that reverts, which is how the run checks that a Safe can pay for
+      // its seeding: any other answer would fail every run once a Safe seeds the drops. Seeding nothing into a week
+      // already seeded reverts from the Safe whoever owns the MerkleRedeem: the Safe doesn't, or the week has a root.
+      const chain = CHAINS.find((c) => c.chainId === chainId);
+      const provider = providers[chainId];
+      assert.notEqual(await provider.getCode(TREASURY_SAFE), "0x");
+      const { problem } = await safeSeedingReadiness({
+        provider,
+        chainId,
+        token: chain.token,
+        merkleRedeem: chain.merkleRedeem,
+        safe: TREASURY_SAFE,
+        week: published.week,
+        root: published.root,
+        amount: BigNumber.from(0),
+      });
+      assert.match(
+        problem,
+        /reverts when simulated from the Safe .* \((Ownable: caller is not the owner|cannot rewrite merkle root)\)$/
+      );
     });
   }
 });

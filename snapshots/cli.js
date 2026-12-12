@@ -48,6 +48,7 @@ import {
   assertSeedingWeek,
   assertSnapshotIntegrity,
   assertStakesAsPublished,
+  safeReadinessReport,
 } from "./src/invariants.js";
 import { executionSteps, seedingFiles } from "./src/seeding.js";
 import { periodDates } from "./src/period.js";
@@ -648,6 +649,28 @@ const main = async () => {
       `  ✓ Chain ${chain.chainId}: the MerkleRedeem's owner is ${chain.owner}, as in config.js, ` +
         (kind === "safe" ? `a Safe whose ${threshold} of ${owners.length} owners sign the seeding` : "an account")
     );
+    // Whether a Safe can pay for the seeding yet, which verify-snapshot.js requires before it writes anything to sign.
+    // What is missing doesn't stop the run: it tells the operator what to fix first. Nor does a check that keeps
+    // failing, as verify-snapshot.js checks again. Until the Safe can pay, the steps leave out its batch file and hashes.
+    let readiness;
+    try {
+      readiness = await safeReadinessReport({
+        provider: chain.provider,
+        chain,
+        seeder: sinfo.seeder,
+        status,
+        week,
+        root,
+        amount: BigNumber.from(snapshot.droppedAmount),
+      });
+    } catch (error) {
+      // without the API key that ethers puts in a failing request's URL
+      const reason = redact(error.reason ?? error.message);
+      const problem = `Chain ${chain.chainId}: couldn't check the Safe's funds (${reason})`;
+      readiness = { problem, line: `  ⚠ ${problem}: verify-snapshot.js checks them before anything is signed` };
+    }
+    if (readiness) console.log(readiness.line);
+    sinfo.unready = readiness?.problem;
   }
 
   /*
@@ -655,11 +678,11 @@ const main = async () => {
    * wallet (see "Signing" in the README): each seeding's link opens the page `node sign.js` serves on this
    * machine, which checks it through the browser wallet and hands it to the wallet. When a Safe owns the
    * MerkleRedeems, they are the Safe transactions its owners sign instead, imported from Transaction Builder
-   * batch files written next to the snapshots. Hold the device against the steps verify-snapshot.js prints on
-   * someone else's machine, not against these. Worked out before anything is published, so that a seeding
-   * that can't be built stops the run here.
+   * batch files, which this run writes next to the snapshots only for a Safe its check above found able to pay.
+   * Hold the device against the steps verify-snapshot.js prints on someone else's machine, not against these.
+   * Worked out before anything is published, so that a seeding that can't be built stops the run here.
    */
-  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename, seeder }) => ({
+  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename, seeder, unready }) => ({
     ...chain,
     week,
     root: snapshot.merkleTree.root,
@@ -668,6 +691,7 @@ const main = async () => {
     // as written for IPFS below, which `node sign.js` reads the seeding from
     file: `.cache/${filename}`,
     seeder,
+    unready,
   }));
   const steps = executionSteps(seedings, { period: currentPeriod });
   const seedingFilesToWrite = seedingFiles(seedings, { period: currentPeriod });

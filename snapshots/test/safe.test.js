@@ -178,14 +178,17 @@ describe("seeding from a Safe", () => {
 
   it("prints the call the way the Builder shows it, with what the Safe has to hold, under its link and file", () => {
     const lines = executionSteps([ethereum, xdai], { period });
-    // once, above the steps: what the hashes are checked against, and that they are only good for one nonce
-    assert.deepEqual(lines.slice(0, 6), [
+    // once, above the steps: what the hashes are checked against, that once signed, only another transaction at its
+    // nonce cancels the seeding, and that the hashes are only good for one nonce
+    assert.deepEqual(lines.slice(0, 8), [
       "Execution Steps:",
       "  Each owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and signs only",
       "  if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that shows",
       '  the fields, its data and nonce). The last owner to sign chooses "No, later": executing at once would approve it',
-      "  without these hashes. Then any owner executes it. The hashes are for the Safe's next nonce: if Safe{Wallet}",
-      "  gives the transaction a later one, run verify-snapshot.js again once the transactions before it are executed.",
+      "  without these hashes. Then any owner executes it. Once the last owner has signed, anyone can execute the seeding",
+      "  whenever the Safe can pay, and only a transaction executed first at its nonce, such as a rejection, cancels it.",
+      "  The hashes are for the Safe's next nonce: if Safe{Wallet} gives the transaction a later one, run",
+      "  verify-snapshot.js again once the transactions before it are executed.",
     ]);
     assert.deepEqual(steps(lines), [
       "  [Pre-req] The Safe holds at least 2754101.425474972269659722 PNK on Ethereum, approved to its MerkleRedeem",
@@ -239,6 +242,31 @@ describe("seeding from a Safe", () => {
       done(1, 69, "Ethereum"),
       done(2, 64, "Gnosis"),
     ]);
+  });
+
+  it("leaves out the batch file and hashes of a seeding the run found the Safe can't pay for yet", () => {
+    // what cli.js's check found, which verify-snapshot.js stops on instead
+    const unready = (seeding) => ({ ...seeding, unready: "Chain 1: the Safe holds 0.0 PNK, less than the drop" });
+    const lines = executionSteps([unready(ethereum), xdai], { period });
+    assert.deepEqual(
+      seedingFiles([unready(ethereum), xdai], { period }).map(({ path }) => path),
+      [".cache/safe-gnosis-2026-11.json"]
+    );
+    const first = lines.indexOf(`  [1] Seed week 69 on Ethereum, as the Safe ${SAFE} (3 of 7 owners sign):`);
+    assert.deepEqual(lines.slice(first - 1, first + 3), [
+      "  [Pre-req] The Safe holds at least 2754101.425474972269659722 PNK on Ethereum, approved to its MerkleRedeem",
+      `  [1] Seed week 69 on Ethereum, as the Safe ${SAFE} (3 of 7 owners sign):`,
+      "      Its batch file and hashes come from verify-snapshot.js, once the Safe can pay for it (⚠ above).",
+      "  [Pre-req] The Safe holds at least 306011.269497219141073302 stPNK on Gnosis, approved to its MerkleRedeem",
+    ]);
+    // Gnosis's, which the Safe can pay for, as ever
+    assert.ok(!lines.includes(`           safeTxHash:   ${expected[1].safeTxHash}`));
+    assert.ok(lines.includes(`           safeTxHash:   ${expected[100].safeTxHash}`));
+    assert.ok(lines.some((line) => line.includes("drag in .cache/safe-gnosis-2026-11.json")));
+    // nothing to sign at all: no file, and no word on how to sign
+    assert.deepEqual(seedingFiles([unready(ethereum), unready(xdai)], { period }), []);
+    const none = executionSteps([unready(ethereum), unready(xdai)], { period });
+    assert.ok(!none.some((line) => /safeTxHash|drag in|Each owner checks/.test(line)), none.join("\n"));
   });
 
   it("refuses a Safe on one chain and an account on the other, and a Safe's seeding without its period", () => {

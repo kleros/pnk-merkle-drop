@@ -13,11 +13,23 @@ import {
   assertSnapshotIntegrity,
   assertStakesAsPublished,
   claimLeaf,
+  safeReadinessReport,
+  safeSeedingReadiness,
   scheduledTarget,
   verifyMerkleProof,
 } from "../src/invariants.js";
 import { periodDates } from "../src/period.js";
-import { FakeChain, Revert, RpcFailure, withoutRetryDelays } from "./support/fake-chain.js";
+import { seedingTransaction } from "../src/seeding.js";
+import {
+  FakeChain,
+  Revert,
+  RpcFailure,
+  failedAs,
+  fakeMerkleRedeem,
+  fakeToken,
+  revertWith,
+  withoutRetryDelays,
+} from "./support/fake-chain.js";
 import { buildSnapshot } from "./support/snapshot.js";
 
 const wei = (value) => BigNumber.from(value);
@@ -350,11 +362,7 @@ describe("seeding", () => {
 
   const merkleRedeem = (roots, token = mainnet.token) => {
     const chain = new FakeChain();
-    chain.contract(
-      mainnet.merkleRedeem,
-      ["function token() view returns (address)", "function weekMerkleRoots(uint256) view returns (bytes32)"],
-      { token: () => token, weekMerkleRoots: ([n]) => roots[n.toNumber()] ?? constants.HashZero }
-    );
+    fakeMerkleRedeem(chain, mainnet.merkleRedeem, { token, roots });
     return chain;
   };
   const seeding = (provider, root = rootA) =>
@@ -376,7 +384,10 @@ describe("seeding", () => {
   });
 
   it("stops on a week seeded with another root", async () => {
-    await assert.rejects(seeding(merkleRedeem({ 66: rootB, 67: rootB })), violates(/already seeded with root/));
+    await assert.rejects(
+      seeding(merkleRedeem({ 66: rootB, 67: rootB })),
+      violates(/week 67 is already seeded with root 0x[0-9a-f]{64}, but this run generated/)
+    );
   });
 
   it("stops when the previous week isn't seeded", async () => {
@@ -385,6 +396,229 @@ describe("seeding", () => {
 
   it("stops when MerkleRedeem distributes another token", async () => {
     await assert.rejects(seeding(merkleRedeem({ 66: rootB }, CHAINS[1].token)), violates(/distributes/));
+  });
+
+  it("stops on a root an earlier week already holds, even when this week holds it too, in capitals or not", async () => {
+    const twice = (earlier, root = rootA) =>
+      violates(
+        new RegExp(
+          `week ${earlier} of MerkleRedeem ${mainnet.merkleRedeem} is already seeded with root ${root}: ` +
+            "seeded again, it would pay its claims twice"
+        )
+      );
+    // the first week, one in between, and the previous one
+    for (const earlier of [0, 12, 66]) {
+      await assert.rejects(seeding(merkleRedeem({ 66: rootB, [earlier]: rootA })), twice(earlier), `week ${earlier}`);
+    }
+    await assert.rejects(seeding(merkleRedeem({ 12: rootA, 66: rootB, 67: rootA })), twice(12));
+    const upper = `0x${rootA.slice(2).toUpperCase()}`;
+    await assert.rejects(seeding(merkleRedeem({ 12: rootA, 66: rootB }), upper), twice(12, upper));
+  });
+
+  it("still accepts the week, or reports it seeded with this root, when every earlier week holds another root", async () => {
+    const earlier = Object.fromEntries([...Array(week).keys()].map((n) => [n, utils.keccak256(utils.hexlify(n + 1))]));
+    assert.equal(await seeding(merkleRedeem(earlier)), "unseeded");
+    assert.equal(await seeding(merkleRedeem({ ...earlier, [week]: rootA })), "seeded");
+  });
+});
+
+describe("a Safe's seeding", () => {
+  const [mainnet] = CHAINS;
+  const SAFE = "0x86eAD908FB5d6F900ff109C9e26f79300f99271A";
+  const merkleRedeem = utils.getAddress(mainnet.merkleRedeem);
+  // the November 2026 drop on Ethereum, seeded as week 69
+  const week = 69;
+  const root = "0xac9372b1dbac9641b364f1ffacc074e9cc791489ac66fdfac70fefb007fbf1d1";
+  const amount = wei("2754101425474972269659722");
+  const previous = { 68: utils.keccak256("0xbb") };
+
+  /**
+   * The chain right before the seeding: the Safe owns the MerkleRedeem, holds the drop and has approved the
+   * MerkleRedeem the largest amount there is, and week 68 is the last seeded, unless `balance`, `allowance` or `roots`
+   * say otherwise. `token` replaces any of the token's functions, and `sent` gets each JSON-RPC request.
+   */
+  const chainWith = ({ balance = amount, allowance = constants.MaxUint256, roots = previous, token, sent } = {}) => {
+    const chain = new FakeChain();
+    fakeToken(chain, mainnet.token, {
+      balances: { [SAFE]: balance },
+      allowances: { [SAFE]: { [merkleRedeem]: allowance } },
+      functions: token,
+    });
+    fakeMerkleRedeem(chain, merkleRedeem, { token: mainnet.token, owner: SAFE, roots });
+    const send = chain.send.bind(chain);
+    chain.send = (...request) => {
+      sent?.push(request);
+      return send(...request);
+    };
+    return chain;
+  };
+  const readiness = (provider) =>
+    safeSeedingReadiness({ provider, chainId: 1, token: mainnet.token, merkleRedeem, safe: SAFE, week, root, amount });
+
+  it("is ready when the Safe holds and has approved the drop, and the seeding succeeds when simulated from it", async () => {
+    const sent = [];
+    const { balance, allowance, problem, kind } = await readiness(chainWith({ sent }));
+    assert.equal(problem, null);
+    assert.equal(kind, null);
+    assert.ok(balance.eq(amount));
+    assert.ok(allowance.eq(constants.MaxUint256));
+    // the seeding's own transaction, from the Safe, with no value, on the latest state
+    const { data } = seedingTransaction({ week, root, amount });
+    assert.deepEqual(sent, [["eth_call", [{ from: SAFE, to: merkleRedeem, data, value: "0x0" }, "latest"]]]);
+    // an approval of exactly the drop is enough
+    assert.equal((await readiness(chainWith({ allowance: amount }))).problem, null);
+  });
+
+  it("says how much the Safe holds when it is less than the drop", async () => {
+    const { balance, problem, kind } = await readiness(chainWith({ balance: amount.sub(1) }));
+    assert.ok(balance.eq(amount.sub(1)));
+    assert.equal(
+      problem,
+      `Chain 1: the Safe ${SAFE} holds 2754101.425474972269659721 PNK, less than the 2754101.425474972269659722 ` +
+        "PNK that seeding week 69 takes"
+    );
+    assert.equal(kind, "funds");
+  });
+
+  it("says how much the Safe has approved when it is less than the drop, and how much it holds if that is too", async () => {
+    const { allowance, problem, kind } = await readiness(chainWith({ allowance: amount.sub(1) }));
+    assert.ok(allowance.eq(amount.sub(1)));
+    assert.equal(
+      problem,
+      `Chain 1: the Safe ${SAFE} has approved 2754101.425474972269659721 PNK to MerkleRedeem ${merkleRedeem}, less ` +
+        "than the 2754101.425474972269659722 PNK that seeding week 69 takes"
+    );
+    assert.equal(kind, "funds");
+    assert.equal(
+      (await readiness(chainWith({ balance: wei(0), allowance: wei(0) }))).problem,
+      `Chain 1: the Safe ${SAFE} holds 0.0 PNK and has approved 0.0 PNK to MerkleRedeem ${merkleRedeem}, less than ` +
+        "the 2754101.425474972269659722 PNK that seeding week 69 takes"
+    );
+  });
+
+  it("gives the reason a seeding simulated from the Safe reverts with, without trying it again", async () => {
+    // seeded in the meantime, as by someone executing a seeding signed earlier
+    const sent = [];
+    const { problem, kind } = await readiness(chainWith({ roots: { ...previous, 69: root }, sent }));
+    assert.equal(
+      problem,
+      `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (cannot rewrite merkle root)`
+    );
+    assert.equal(kind, "reverts");
+    assert.equal(sent.length, 1);
+    // a token whose transferFrom reverts without a reason, which the seeding passes on: the node's message
+    const reverting = () => {
+      throw new Revert();
+    };
+    assert.equal(
+      (await readiness(chainWith({ token: { transferFrom: reverting } }))).problem,
+      `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (execution reverted)`
+    );
+  });
+
+  it("isn't ready when the simulated seeding answers anything but 0x, as a revert answered with its data", async () => {
+    const chain = chainWith({ roots: { ...previous, 69: root } });
+    const send = chain.send;
+    chain.send = (...request) => send(...request).catch((error) => error.error.data);
+    const { problem, kind } = await readiness(chain);
+    assert.equal(
+      problem,
+      `Chain 1: seeding week 69 returns ${revertWith("cannot rewrite merkle root").data} when simulated from the ` +
+        `Safe ${SAFE}, not 0x`
+    );
+    assert.equal(kind, "answer");
+  });
+
+  it("tells a revert from the RPC failing by the node's answer, however the node words it and ethers passes it on", async () => {
+    // the seeding of a week seeded in the meantime, which reverts, answered as `revertAnswer` and `failedAs` say
+    const answered = (revertAnswer, transport) => {
+      const sent = [];
+      const chain = chainWith({ roots: { ...previous, 69: root }, sent });
+      if (revertAnswer) chain.revertAnswer = revertAnswer;
+      if (transport) chain.failedAs = transport;
+      return { sent, problem: readiness(chain).then((result) => result.problem) };
+    };
+    const reverts = (reason) => `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (${reason})`;
+    // A revert is answered once, and known by its code alone, or by its message, as when a node answers -32000
+    // without the revert data. Over HTTP 200, as from the RPCs the runs use, or another status, or a WebSocket.
+    const cases = [
+      [(data) => ({ code: 3, message: "VM execution error.", data }), undefined, "cannot rewrite merkle root"],
+      [() => ({ code: -32000, message: "execution reverted" }), undefined, "execution reverted"],
+      [undefined, failedAs.http500, "cannot rewrite merkle root"],
+      [undefined, failedAs.webSocket, "cannot rewrite merkle root"],
+    ];
+    for (const [revertAnswer, transport, reason] of cases) {
+      const { sent, problem } = answered(revertAnswer, transport);
+      assert.equal(await problem, reverts(reason));
+      assert.equal(sent.length, 1);
+    }
+    // any other answer is the RPC failing, tried again, then thrown
+    for (const transport of [failedAs.http200, failedAs.http500, failedAs.webSocket]) {
+      await withoutRetryDelays(async () => {
+        const { sent, problem } = answered(() => ({ code: -32603, message: "internal error" }), transport);
+        await assert.rejects(problem);
+        assert.equal(sent.length, 4);
+      });
+    }
+  });
+
+  it("throws only when the RPC keeps failing, once it has tried again", async () => {
+    let attempts = 0;
+    const failing = () => {
+      attempts += 1;
+      throw new RpcFailure();
+    };
+    await withoutRetryDelays(() =>
+      assert.rejects(readiness(chainWith({ token: { transferFrom: failing } })), /503 Service Unavailable/)
+    );
+    assert.equal(attempts, 4);
+    await withoutRetryDelays(() =>
+      assert.rejects(readiness(chainWith({ token: { balanceOf: failing } })), /503 Service Unavailable/)
+    );
+  });
+
+  // what cli.js and verify-snapshot.js check and print, of a week the Safe seeds unless `seeder` and `status` say
+  const safe = { kind: "safe", threshold: 3, owners: [SAFE], nonce: 110 };
+  const report = (provider, { seeder = safe, status = "unseeded" } = {}) =>
+    safeReadinessReport({ provider, chain: { ...mainnet, owner: SAFE }, seeder, status, week, root, amount });
+
+  it("is checked only when a Safe seeds a week that isn't seeded yet", async () => {
+    // an account, which the seeding page checks itself, or a week seeded already: nothing is asked of the chain
+    const sent = [];
+    const chain = chainWith({ sent });
+    assert.equal(await report(chain, { seeder: { kind: "account" } }), null);
+    assert.equal(await report(chain, { status: "seeded" }), null);
+    assert.deepEqual(chain.calls, []);
+    assert.deepEqual(sent, []);
+  });
+
+  it("prints a ✓ with what the Safe holds and has approved, any approval from 2^255 on as unlimited", async () => {
+    const ready = (approved) =>
+      `  ✓ Chain 1: the Safe ${SAFE} holds 2754101.425474972269659722 PNK and has approved ${approved}, and ` +
+      "seeding week 69 succeeds when simulated from it";
+    const unlimited = wei(2).pow(255);
+    assert.deepEqual(await report(chainWith({ allowance: unlimited })), {
+      problem: null,
+      kind: null,
+      line: ready("an unlimited amount"),
+    });
+    assert.equal(
+      (await report(chainWith({ allowance: unlimited.sub(1) }))).line,
+      ready("57896044618658097711785492504343953926634992332820282019728.792003956564819967 PNK")
+    );
+    assert.equal((await report(chainWith({ allowance: amount }))).line, ready("2754101.425474972269659722 PNK"));
+  });
+
+  it("prints a ⚠ with what keeps the Safe from seeding rather than failing, and to find out why for a revert", async () => {
+    const short = await report(chainWith({ balance: wei(0) }));
+    assert.equal(short.kind, "funds");
+    assert.equal(short.line, `  ⚠ ${short.problem}: verify-snapshot.js stops until that is fixed`);
+    const reverting = await report(chainWith({ roots: { ...previous, 69: root } }));
+    assert.equal(reverting.kind, "reverts");
+    assert.equal(
+      reverting.line,
+      `  ⚠ ${reverting.problem}: find out why, as verify-snapshot.js stops until that is fixed`
+    );
   });
 });
 

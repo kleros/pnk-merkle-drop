@@ -46,7 +46,7 @@ const NETWORKS = {
   100: { name: "Gnosis", token: "stPNK", explorer: "https://gnosisscan.io/tx/", shortName: "gno" },
 };
 
-function networkOf(chainId) {
+export function networkOf(chainId) {
   const network = NETWORKS[chainId];
   if (!network) throw new Error(`No known network name for chain ${chainId} — add it to NETWORKS`);
   return network;
@@ -111,7 +111,9 @@ export function seedingInstructions({ chainId, merkleRedeem, week, root, amount 
  *
  * @param {object[]} seedings The period's seedings, as chains of CHAINS with the week, root and amount each
  *   seeds, its status: "seeded" when the week already has the root, "unseeded" otherwise, the snapshot
- *   `file` it comes from, which `node sign.js` is started with, and the `seeder` assertSeeder found.
+ *   `file` it comes from, which `node sign.js` is started with, and the `seeder` assertSeeder found. When a
+ *   Safe seeds them, cli.js also gives `unready`, what keeps the Safe from paying for a seeding yet, if
+ *   anything does: that seeding's batch file and hashes are left out, for verify-snapshot.js to give.
  * @param {object} [options]
  * @param {string} [options.period] The period, as `YYYY-MM`, which a Safe's batch files are named after.
  * @returns {string[]} The lines to print.
@@ -187,6 +189,7 @@ function seededBySafe(seedings) {
  * The Safe transaction that seeds each chain's week left to seed: a single seedAllocations call, which takes the
  * drop from the Safe, so the Safe has to hold it and to have approved its MerkleRedeem, once and for good. Only the
  * Safe's own seedings can spend that approval, since seedAllocations takes the drop from its caller, the owner.
+ * None for a seeding the Safe can't pay for yet: signed, it would hold up the Safe's queue at its nonce.
  */
 function safeSeedings(seedings, period) {
   const match = /^(\d{4})-(\d{2})$/.exec(period ?? "");
@@ -194,7 +197,7 @@ function safeSeedings(seedings, period) {
   // the period's end rather than the run's time, so that every run and verify-snapshot.js write the same file
   const createdAt = Date.UTC(Number(match[1]), Number(match[2]), 1);
   return seedings
-    .filter(({ status }) => status !== "seeded")
+    .filter(({ status, unready }) => status !== "seeded" && !unready)
     .map((seeding) => {
       const { chainId, owner: safe, seeder, week, root, amount, merkleRedeem, file } = seeding;
       const { name } = networkOf(chainId);
@@ -219,7 +222,8 @@ function safeSeedings(seedings, period) {
 
 /**
  * The files the seedings are signed from: when a Safe seeds them, a Transaction Builder batch for each Safe
- * transaction, to write next to its snapshot file. None when the owner's account seeds them.
+ * transaction, to write next to its snapshot file, once the Safe can pay for it. None when the owner's account
+ * seeds them.
  *
  * @returns {{ path: string, contents: string }[]}
  */
@@ -234,7 +238,8 @@ export function seedingFiles(seedings, { period } = {}) {
 /**
  * The steps when a Safe owns the MerkleRedeems: for each chain, what the Safe has to hold, its transaction,
  * imported into the Transaction Builder from the batch file, the call the way the Builder shows it, and the
- * hashes the owners' devices show when they sign it, at the Safe's next nonce. The chains don't wait on each other.
+ * hashes the owners' devices show when they sign it, at the Safe's next nonce, once the Safe can pay for it. The
+ * chains don't wait on each other.
  */
 function safeExecutionSteps(seedings, period) {
   const plans = safeSeedings(seedings, period);
@@ -246,8 +251,10 @@ function safeExecutionSteps(seedings, period) {
       "  Each owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and signs only",
       "  if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that shows",
       '  the fields, its data and nonce). The last owner to sign chooses "No, later": executing at once would approve it',
-      "  without these hashes. Then any owner executes it. The hashes are for the Safe's next nonce: if Safe{Wallet}",
-      "  gives the transaction a later one, run verify-snapshot.js again once the transactions before it are executed."
+      "  without these hashes. Then any owner executes it. Once the last owner has signed, anyone can execute the seeding",
+      "  whenever the Safe can pay, and only a transaction executed first at its nonce, such as a rejection, cancels it.",
+      "  The hashes are for the Safe's next nonce: if Safe{Wallet} gives the transaction a later one, run",
+      "  verify-snapshot.js again once the transactions before it are executed."
     );
   }
   [1, 100].forEach((chainId, i) => {
@@ -260,19 +267,28 @@ function safeExecutionSteps(seedings, period) {
       );
       return;
     }
-    const { call, hashes, path } = plans.find((plan) => plan.seeding === seeding);
     const { owner: safe, seeder, week, amount } = seeding;
+    lines.push(
+      `  [Pre-req] The Safe holds at least ${utils.formatEther(
+        amount
+      )} ${token} on ${name}, approved to its MerkleRedeem`,
+      `  [${i + 1}] Seed week ${week} on ${name}, as the Safe ${utils.getAddress(safe)} (` +
+        `${seeder.threshold} of ${seeder.owners.length} owners sign):`
+    );
+    // nothing to import or sign until the Safe can pay, which cli.js found it can't yet, or couldn't check
+    if (seeding.unready) {
+      lines.push(
+        "      Its batch file and hashes come from verify-snapshot.js, once the Safe can pay for it (⚠ above)."
+      );
+      return;
+    }
+    const { call, hashes, path } = plans.find((plan) => plan.seeding === seeding);
     const { contractMethod, contractInputsValues: values } = call.transaction;
     const shown = (input, type) =>
       type === "uint256" && input !== "_week"
         ? `${values[input]} (${utils.formatEther(values[input])})`
         : values[input];
     lines.push(
-      `  [Pre-req] The Safe holds at least ${utils.formatEther(
-        amount
-      )} ${token} on ${name}, approved to its MerkleRedeem`,
-      `  [${i + 1}] Seed week ${week} on ${name}, as the Safe ${utils.getAddress(safe)} (` +
-        `${seeder.threshold} of ${seeder.owners.length} owners sign):`,
       `      In its Transaction Builder, drag in ${path}, then Create batch and Send batch:`,
       `      ${transactionBuilderLink(shortName, safe)}`,
       `      seedAllocations, on ${name}'s MerkleRedeem ${call.to}`,

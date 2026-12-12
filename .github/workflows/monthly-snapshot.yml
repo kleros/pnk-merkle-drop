@@ -136,17 +136,17 @@ jobs:
           if [ "$FORCE" = "true" ]; then args+=("--force"); fi
           node cli.js "${args[@]}" 2>&1 | tee run.log
 
-      # The files the run wrote: the snapshots it pinned, and the Transaction Builder batches when a Safe
-      # seeds them. cli.js only succeeds once it has written them all, so finding none fails the run.
+      # The snapshots the run pinned, and nothing else. cli.js only succeeds once it has written them, so
+      # finding none fails the run. It also writes a Safe's batch files once the Safe can pay, which are left
+      # out: the owners import the ones verify-snapshot.js writes on a second machine (see "Seeding from a
+      # Safe" in snapshots/README.md).
       - uses: actions/upload-artifact@v7
         if: steps.generate.outcome == 'success'
         with:
           name: snapshots-${{ inputs.period }}
           # .cache is a dotted path, which upload-artifact skips by default
           include-hidden-files: true
-          path: |
-            snapshots/.cache/*snapshot-*.json
-            snapshots/.cache/safe-*.json
+          path: snapshots/.cache/*snapshot-*.json
           retention-days: 90
           if-no-files-found: error
 
