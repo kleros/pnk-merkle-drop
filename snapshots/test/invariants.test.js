@@ -15,17 +15,22 @@ import {
   claimLeaf,
   safeReadinessReport,
   safeSeedingReadiness,
+  safeWarnings,
   scheduledTarget,
   verifyMerkleProof,
 } from "../src/invariants.js";
 import { periodDates } from "../src/period.js";
-import { seedingTransaction } from "../src/seeding.js";
+import { MULTI_SEND_CALL_ONLY as MULTI_SEND_ADDRESS, safeTransaction } from "../src/safe.js";
+import { safeSeedingCalls } from "../src/seeding.js";
 import {
   FakeChain,
+  GUARD_STORAGE_SLOT,
+  MULTI_SEND_CALL_ONLY,
   Revert,
   RpcFailure,
   failedAs,
   fakeMerkleRedeem,
+  fakeSafe,
   fakeToken,
   revertWith,
   withoutRetryDelays,
@@ -431,20 +436,28 @@ describe("a Safe's seeding", () => {
   const root = "0xac9372b1dbac9641b364f1ffacc074e9cc791489ac66fdfac70fefb007fbf1d1";
   const amount = wei("2754101425474972269659722");
   const previous = { 68: utils.keccak256("0xbb") };
+  const safeInterface = new utils.Interface([
+    "function simulateAndRevert(address targetContract, bytes calldataPayload)",
+  ]);
+  // what a Safe's simulateAndRevert reverts with: whether the delegatecall succeeded, then what it returned
+  const outcome = (success, returned = "0x") =>
+    utils.hexConcat([
+      utils.defaultAbiCoder.encode(["bool", "uint256"], [success, utils.hexDataLength(returned)]),
+      returned,
+    ]);
 
   /**
-   * The chain right before the seeding: the Safe owns the MerkleRedeem, holds the drop and has approved the
-   * MerkleRedeem the largest amount there is, and week 68 is the last seeded, unless `balance`, `allowance` or `roots`
-   * say otherwise. `token` replaces any of the token's functions, and `sent` gets each JSON-RPC request.
+   * The chain right before the seeding: the Safe owns the MerkleRedeem and holds the drop, has approved nothing, and
+   * week 68 is the last seeded, unless `balance`, `owner` or `roots` say otherwise. `token` replaces any of the
+   * token's functions, `simulateAndRevert` the Safe's, and `sent` gets each JSON-RPC request.
    */
-  const chainWith = ({ balance = amount, allowance = constants.MaxUint256, roots = previous, token, sent } = {}) => {
+  const chainWith = ({ balance = amount, owner = SAFE, roots = previous, token, simulateAndRevert, sent } = {}) => {
     const chain = new FakeChain();
-    fakeToken(chain, mainnet.token, {
-      balances: { [SAFE]: balance },
-      allowances: { [SAFE]: { [merkleRedeem]: allowance } },
-      functions: token,
-    });
-    fakeMerkleRedeem(chain, merkleRedeem, { token: mainnet.token, owner: SAFE, roots });
+    fakeToken(chain, mainnet.token, { balances: { [SAFE]: balance }, functions: token });
+    fakeMerkleRedeem(chain, merkleRedeem, { token: mainnet.token, owner, roots });
+    const safe = fakeSafe(chain, SAFE, { threshold: 3, owners: [SAFE], nonce: 110 });
+    if (simulateAndRevert)
+      chain.contracts.get(safe.address.toLowerCase()).functions.simulateAndRevert = simulateAndRevert;
     const send = chain.send.bind(chain);
     chain.send = (...request) => {
       sent?.push(request);
@@ -454,19 +467,25 @@ describe("a Safe's seeding", () => {
   };
   const readiness = (provider) =>
     safeSeedingReadiness({ provider, chainId: 1, token: mainnet.token, merkleRedeem, safe: SAFE, week, root, amount });
+  const reverts = (reason) => `Chain 1: seeding week 69 reverts when simulated as the Safe ${SAFE} (${reason})`;
+  const noReason =
+    "its batch gives no reason: the token refuses the approval or the transfer, or the MerkleRedeem the seeding";
+  const unread = (got) =>
+    `Chain 1: the Safe ${SAFE} ${got} when asked to simulate seeding week 69, which doesn't say whether the ` +
+    "seeding would succeed";
 
-  it("is ready when the Safe holds and has approved the drop, and the seeding succeeds when simulated from it", async () => {
+  it("is ready when the Safe holds the drop, and the batch that approves and seeds it succeeds, simulated as the Safe", async () => {
     const sent = [];
-    const { balance, allowance, problem, kind } = await readiness(chainWith({ sent }));
+    const { balance, problem, kind } = await readiness(chainWith({ sent }));
     assert.equal(problem, null);
     assert.equal(kind, null);
     assert.ok(balance.eq(amount));
-    assert.ok(allowance.eq(constants.MaxUint256));
-    // the seeding's own transaction, from the Safe, with no value, on the latest state
-    const { data } = seedingTransaction({ week, root, amount });
-    assert.deepEqual(sent, [["eth_call", [{ from: SAFE, to: merkleRedeem, data, value: "0x0" }, "latest"]]]);
-    // an approval of exactly the drop is enough
-    assert.equal((await readiness(chainWith({ allowance: amount }))).problem, null);
+    // The Safe is asked to simulate the very transaction its owners sign, on the latest state: a delegatecall to
+    // MultiSendCallOnly with the batch, whose approval is all the seeding has to go by.
+    const batch = safeTransaction(safeSeedingCalls({ token: mainnet.token, merkleRedeem, week, root, amount }));
+    assert.equal(batch.to, MULTI_SEND_ADDRESS);
+    const data = safeInterface.encodeFunctionData("simulateAndRevert", [batch.to, batch.data]);
+    assert.deepEqual(sent, [["eth_call", [{ to: SAFE, data }, "latest"]]]);
   });
 
   it("says how much the Safe holds when it is less than the drop", async () => {
@@ -480,77 +499,105 @@ describe("a Safe's seeding", () => {
     assert.equal(kind, "funds");
   });
 
-  it("says how much the Safe has approved when it is less than the drop, and how much it holds if that is too", async () => {
-    const { allowance, problem, kind } = await readiness(chainWith({ allowance: amount.sub(1) }));
-    assert.ok(allowance.eq(amount.sub(1)));
-    assert.equal(
-      problem,
-      `Chain 1: the Safe ${SAFE} has approved 2754101.425474972269659721 PNK to MerkleRedeem ${merkleRedeem}, less ` +
-        "than the 2754101.425474972269659722 PNK that seeding week 69 takes"
-    );
-    assert.equal(kind, "funds");
-    assert.equal(
-      (await readiness(chainWith({ balance: wei(0), allowance: wei(0) }))).problem,
-      `Chain 1: the Safe ${SAFE} holds 0.0 PNK and has approved 0.0 PNK to MerkleRedeem ${merkleRedeem}, less than ` +
-        "the 2754101.425474972269659722 PNK that seeding week 69 takes"
-    );
-  });
-
-  it("gives the reason a seeding simulated from the Safe reverts with, without trying it again", async () => {
+  it("isn't ready when a call of the batch reverts, simulated once, with the reason if the Safe passes one on", async () => {
     // seeded in the meantime, as by someone executing a seeding signed earlier
     const sent = [];
-    const { problem, kind } = await readiness(chainWith({ roots: { ...previous, 69: root }, sent }));
-    assert.equal(
-      problem,
-      `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (cannot rewrite merkle root)`
-    );
-    assert.equal(kind, "reverts");
+    const seeded = await readiness(chainWith({ roots: { ...previous, 69: root }, sent }));
+    assert.equal(seeded.problem, reverts(noReason));
+    assert.equal(seeded.kind, "reverts");
     assert.equal(sent.length, 1);
-    // a token whose transferFrom reverts without a reason, which the seeding passes on: the node's message
     const reverting = () => {
       throw new Revert();
     };
-    assert.equal(
-      (await readiness(chainWith({ token: { transferFrom: reverting } }))).problem,
-      `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (execution reverted)`
-    );
-  });
-
-  it("isn't ready when the simulated seeding answers anything but 0x, as a revert answered with its data", async () => {
-    const chain = chainWith({ roots: { ...previous, 69: root } });
-    const send = chain.send;
-    chain.send = (...request) => send(...request).catch((error) => error.error.data);
-    const { problem, kind } = await readiness(chain);
-    assert.equal(
-      problem,
-      `Chain 1: seeding week 69 returns ${revertWith("cannot rewrite merkle root").data} when simulated from the ` +
-        `Safe ${SAFE}, not 0x`
-    );
-    assert.equal(kind, "answer");
-  });
-
-  it("tells a revert from the RPC failing by the node's answer, however the node words it and ethers passes it on", async () => {
-    // the seeding of a week seeded in the meantime, which reverts, answered as `revertAnswer` and `failedAs` say
-    const answered = (revertAnswer, transport) => {
-      const sent = [];
-      const chain = chainWith({ roots: { ...previous, 69: root }, sent });
-      if (revertAnswer) chain.revertAnswer = revertAnswer;
-      if (transport) chain.failedAs = transport;
-      return { sent, problem: readiness(chain).then((result) => result.problem) };
-    };
-    const reverts = (reason) => `Chain 1: seeding week 69 reverts when simulated from the Safe ${SAFE} (${reason})`;
-    // A revert is answered once, and known by its code alone, or by its message, as when a node answers -32000
-    // without the revert data. Over HTTP 200, as from the RPCs the runs use, or another status, or a WebSocket.
-    const cases = [
-      [(data) => ({ code: 3, message: "VM execution error.", data }), undefined, "cannot rewrite merkle root"],
-      [() => ({ code: -32000, message: "execution reverted" }), undefined, "execution reverted"],
-      [undefined, failedAs.http500, "cannot rewrite merkle root"],
-      [undefined, failedAs.webSocket, "cannot rewrite merkle root"],
+    // a token that refuses the approval, or the transfer, by reverting or by answering false; a MerkleRedeem the
+    // Safe doesn't own; and an approval of less than the drop, were the batch to make one
+    const refused = [
+      { token: { approve: reverting } },
+      { token: { transferFrom: reverting } },
+      { token: { transferFrom: () => false } },
+      { owner: mainnet.owner },
+      { token: { approve: () => true } },
     ];
-    for (const [revertAnswer, transport, reason] of cases) {
-      const { sent, problem } = answered(revertAnswer, transport);
-      assert.equal(await problem, reverts(reason));
-      assert.equal(sent.length, 1);
+    for (const chain of refused) assert.equal((await readiness(chainWith(chain))).problem, reverts(noReason));
+    // MultiSendCallOnly gives no reason, but what the Safe passes on of another delegatecall's is given
+    const explained = () => {
+      throw new Revert(outcome(false, revertWith("GS000").data));
+    };
+    assert.equal((await readiness(chainWith({ simulateAndRevert: explained }))).problem, reverts("GS000"));
+    // and anything else it passes on, as it is
+    const panicked = () => {
+      throw new Revert(outcome(false, "0x4e487b710000000000000000000000000000000000000000000000000000000000000011"));
+    };
+    assert.equal(
+      (await readiness(chainWith({ simulateAndRevert: panicked }))).problem,
+      reverts("with 0x4e487b710000000000000000000000000000000000000000000000000000000000000011")
+    );
+  });
+
+  it("isn't ready when the Safe's answer doesn't say how the simulation went", async () => {
+    const answers = [
+      // a contract that returns where a Safe reverts
+      [() => [], "returns 0x"],
+      // one without simulateAndRevert, which reverts with nothing, or with a reason of its own
+      [
+        () => {
+          throw new Revert();
+        },
+        "reverts with 0x (execution reverted)",
+      ],
+      [
+        () => {
+          throw revertWith("no such method");
+        },
+        `reverts with ${revertWith("no such method").data} (execution reverted)`,
+      ],
+      // neither true nor false, or a length that isn't that of what follows
+      [
+        () => {
+          throw new Revert(utils.defaultAbiCoder.encode(["uint256", "uint256"], [2, 0]));
+        },
+        `reverts with ${utils.defaultAbiCoder.encode(["uint256", "uint256"], [2, 0])} (execution reverted)`,
+      ],
+      [
+        () => {
+          throw new Revert(utils.defaultAbiCoder.encode(["bool", "uint256"], [true, 32]));
+        },
+        `reverts with ${utils.defaultAbiCoder.encode(["bool", "uint256"], [true, 32])} (execution reverted)`,
+      ],
+    ];
+    for (const [simulateAndRevert, got] of answers) {
+      const { problem, kind } = await readiness(chainWith({ simulateAndRevert }));
+      assert.equal(problem, unread(got));
+      assert.equal(kind, "answer");
+    }
+    // a node that says the call reverted without passing on its data
+    const chain = chainWith();
+    chain.revertAnswer = () => ({ code: -32000, message: "execution reverted" });
+    assert.equal((await readiness(chain)).problem, unread("reverts with no data (execution reverted)"));
+  });
+
+  it("reads the simulation from the node's answer, however the node words it and ethers passes it on", async () => {
+    const answered = (revertAnswer, transport, chain = {}) => {
+      const sent = [];
+      const provider = chainWith({ ...chain, sent });
+      if (revertAnswer) provider.revertAnswer = revertAnswer;
+      if (transport) provider.failedAs = transport;
+      return { sent, problem: readiness(provider).then((result) => result.problem) };
+    };
+    // The Safe's revert is answered once, and known by its code alone, or by its message. Over HTTP 200, as from
+    // the RPCs the runs use, or another status, or a WebSocket.
+    const cases = [
+      [(data) => ({ code: 3, message: "VM execution error.", data }), undefined],
+      [(data) => ({ code: -32000, message: "execution reverted", data }), undefined],
+      [undefined, failedAs.http500],
+      [undefined, failedAs.webSocket],
+    ];
+    for (const [revertAnswer, transport] of cases) {
+      const ready = answered(revertAnswer, transport);
+      assert.equal(await ready.problem, null);
+      assert.equal(ready.sent.length, 1);
+      const seeded = answered(revertAnswer, transport, { roots: { ...previous, 69: root } });
+      assert.equal(await seeded.problem, reverts(noReason));
     }
     // any other answer is the RPC failing, tried again, then thrown
     for (const transport of [failedAs.http200, failedAs.http500, failedAs.webSocket]) {
@@ -578,7 +625,7 @@ describe("a Safe's seeding", () => {
   });
 
   // what cli.js and verify-snapshot.js check and print, of a week the Safe seeds unless `seeder` and `status` say
-  const safe = { kind: "safe", threshold: 3, owners: [SAFE], nonce: 110 };
+  const safe = { kind: "safe", threshold: 3, owners: [SAFE], nonce: 110, modules: [] };
   const report = (provider, { seeder = safe, status = "unseeded" } = {}) =>
     safeReadinessReport({ provider, chain: { ...mainnet, owner: SAFE }, seeder, status, week, root, amount });
 
@@ -592,21 +639,18 @@ describe("a Safe's seeding", () => {
     assert.deepEqual(sent, []);
   });
 
-  it("prints a ✓ with what the Safe holds and has approved, any approval from 2^255 on as unlimited", async () => {
-    const ready = (approved) =>
-      `  ✓ Chain 1: the Safe ${SAFE} holds 2754101.425474972269659722 PNK and has approved ${approved}, and ` +
-      "seeding week 69 succeeds when simulated from it";
-    const unlimited = wei(2).pow(255);
-    assert.deepEqual(await report(chainWith({ allowance: unlimited })), {
+  it("prints a ✓ with what the Safe holds, whatever it holds beyond the drop", async () => {
+    assert.deepEqual(await report(chainWith()), {
       problem: null,
       kind: null,
-      line: ready("an unlimited amount"),
+      line:
+        `  ✓ Chain 1: the Safe ${SAFE} holds 2754101.425474972269659722 PNK, and the batch that approves it and ` +
+        "seeds week 69 succeeds when simulated as the Safe",
     });
-    assert.equal(
-      (await report(chainWith({ allowance: unlimited.sub(1) }))).line,
-      ready("57896044618658097711785492504343953926634992332820282019728.792003956564819967 PNK")
+    assert.match(
+      (await report(chainWith({ balance: amount.mul(12) }))).line,
+      /holds 33049217\.105699667235916664 PNK,/
     );
-    assert.equal((await report(chainWith({ allowance: amount }))).line, ready("2754101.425474972269659722 PNK"));
   });
 
   it("prints a ⚠ with what keeps the Safe from seeding rather than failing, and to find out why for a revert", async () => {
@@ -626,10 +670,13 @@ describe("seeder", () => {
   const [mainnet] = CHAINS;
   const SAFE = "0x86eAD908FB5d6F900ff109C9e26f79300f99271A";
   const owners = [mainnet.owner, "0x0C120205a493ea0BBD71256073298ED2Ba629338"];
-  // the chain's MerkleRedeem, owned by `owner`, and the contract at `owner` if `safe` gives its functions
-  const chainWith = (owner, safe) => {
+  const MODULE = "0x0DA0C3e52C977Ed3cBc641fF02DD271c3ED55aFe";
+  // the chain's MerkleRedeem, owned by `owner`, the contract at `owner` if `safe` gives its functions, and
+  // MultiSendCallOnly 1.4.1's code at its address unless `multiSendCode` gives another
+  const chainWith = (owner, safe, multiSendCode = MULTI_SEND_CALL_ONLY.code) => {
     const chain = new FakeChain();
     chain.contract(mainnet.merkleRedeem, ["function owner() view returns (address)"], { owner: () => owner });
+    if (multiSendCode) chain.setCode(MULTI_SEND_CALL_ONLY.address, multiSendCode);
     if (safe) {
       chain.contract(
         owner,
@@ -638,6 +685,7 @@ describe("seeder", () => {
           "function getThreshold() view returns (uint256)",
           "function getOwners() view returns (address[])",
           "function nonce() view returns (uint256)",
+          "function getModulesPaginated(address start, uint256 pageSize) view returns (address[] array, address next)",
         ],
         safe
       );
@@ -645,20 +693,89 @@ describe("seeder", () => {
     return chain;
   };
   const seeder = (provider, owner) => assertSeeder({ provider, chainId: 1, merkleRedeem: mainnet.merkleRedeem, owner });
-  const safe141 = { VERSION: () => "1.4.1", getThreshold: () => 2, getOwners: () => owners, nonce: () => 110 };
+  const SENTINEL = "0x0000000000000000000000000000000000000001";
+  const safe141 = {
+    VERSION: () => "1.4.1",
+    getThreshold: () => 2,
+    getOwners: () => owners,
+    nonce: () => 110,
+    getModulesPaginated: () => [[], SENTINEL],
+  };
 
   it("is the owner in config.js: an account without code, which seeds on the seeding page", async () => {
     assert.deepEqual(await seeder(chainWith(mainnet.owner), mainnet.owner), { kind: "account" });
+    // whatever MultiSendCallOnly's address holds, which only a Safe's seeding goes through
+    assert.deepEqual(await seeder(chainWith(mainnet.owner, undefined, null), mainnet.owner), { kind: "account" });
   });
 
-  it("is a Safe 1.4.1 when the owner is one, with its owners, how many sign, and its next nonce", async () => {
-    assert.deepEqual(await seeder(chainWith(SAFE, safe141), SAFE), { kind: "safe", threshold: 2, owners, nonce: 110 });
+  it("is a Safe 1.4.1 when the owner is one, with its owners, how many sign, its next nonce, modules and guard", async () => {
+    assert.deepEqual(await seeder(chainWith(SAFE, safe141), SAFE), {
+      kind: "safe",
+      threshold: 2,
+      owners,
+      nonce: 110,
+      modules: [],
+      moreModules: false,
+      guard: null,
+    });
+    // its modules are asked for from the start of the Safe's list, and a page that doesn't end the list says so
+    let asked;
+    const withModules = (next) => ({
+      ...safe141,
+      getModulesPaginated: ([start, pageSize]) => {
+        asked = [start, pageSize.toNumber()];
+        return [[MODULE], next];
+      },
+    });
+    const one = await seeder(chainWith(SAFE, withModules(SENTINEL)), SAFE);
+    assert.deepEqual([one.modules, one.moreModules], [[MODULE], false]);
+    assert.deepEqual(asked, [SENTINEL, 10]);
+    assert.equal((await seeder(chainWith(SAFE, withModules(MODULE)), SAFE)).moreModules, true);
+    // its guard is read from the slot a Safe keeps it in
+    const guarded = chainWith(SAFE, safe141);
+    guarded.setStorageAt(SAFE, GUARD_STORAGE_SLOT, MODULE);
+    assert.equal((await seeder(guarded, SAFE)).guard, MODULE);
+  });
+
+  it("warns of a Safe's modules, which need none of its owners' signatures, and of its guard", () => {
+    const safe = { kind: "safe", threshold: 2, owners, nonce: 110, modules: [], moreModules: false, guard: null };
+    assert.deepEqual(safeWarnings({ chainId: 1, owner: SAFE, seeder: safe }), []);
+    assert.deepEqual(safeWarnings({ chainId: 1, owner: mainnet.owner, seeder: { kind: "account" } }), []);
+    const modules = (count) =>
+      `  ⚠ Chain 100: the Safe ${SAFE} has ${count} module(s), ${MODULE}, which can make it send any transaction ` +
+      "without its owners' signatures";
+    assert.deepEqual(safeWarnings({ chainId: 100, owner: SAFE, seeder: { ...safe, modules: [MODULE] } }), [
+      modules("1"),
+    ]);
+    assert.deepEqual(
+      safeWarnings({ chainId: 100, owner: SAFE, seeder: { ...safe, modules: [MODULE], moreModules: true } }),
+      [modules("at least 1")]
+    );
+    assert.deepEqual(
+      safeWarnings({ chainId: 100, owner: SAFE, seeder: { ...safe, modules: [MODULE], guard: MODULE } }),
+      [
+        modules("1"),
+        `  ⚠ Chain 100: the Safe ${SAFE} has a transaction guard, ${MODULE}, which can refuse a seeding that succeeds ` +
+          "when simulated",
+      ]
+    );
   });
 
   it("stops on a MerkleRedeem owned by anyone but the owner in config.js", async () => {
     await assert.rejects(
       seeder(chainWith(SAFE, safe141), mainnet.owner),
       violates(new RegExp(`is owned by ${SAFE}, not by ${mainnet.owner}, the owner in config.js`))
+    );
+  });
+
+  it("stops on a Safe whose chain doesn't hold MultiSendCallOnly 1.4.1's code where its seeding delegatecalls", async () => {
+    const other = /0x9641d764fc13c8B624c04430C7356C1C7C8102e2 doesn't hold MultiSendCallOnly 1\.4\.1's code/;
+    // no code there, or other code, by a byte
+    await assert.rejects(seeder(chainWith(SAFE, safe141, null), SAFE), violates(other));
+    await assert.rejects(seeder(chainWith(SAFE, safe141, `${MULTI_SEND_CALL_ONLY.code}00`), SAFE), violates(other));
+    await assert.rejects(
+      seeder(chainWith(SAFE, safe141, MULTI_SEND_CALL_ONLY.code.replace(/.$/, "0")), SAFE),
+      violates(other)
     );
   });
 

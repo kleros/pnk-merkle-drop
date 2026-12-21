@@ -48,6 +48,7 @@ import {
   assertSeedingWeek,
   assertSnapshotIntegrity,
   assertStakesAsPublished,
+  safeWarnings,
   safeReadinessReport,
 } from "./src/invariants.js";
 import { executionSteps, seedingFiles } from "./src/seeding.js";
@@ -649,6 +650,9 @@ const main = async () => {
       `  ✓ Chain ${chain.chainId}: the MerkleRedeem's owner is ${chain.owner}, as in config.js, ` +
         (kind === "safe" ? `a Safe whose ${threshold} of ${owners.length} owners sign the seeding` : "an account")
     );
+    for (const warning of safeWarnings({ chainId: chain.chainId, owner: chain.owner, seeder: sinfo.seeder })) {
+      console.log(warning);
+    }
     // Whether a Safe can pay for the seeding yet, which verify-snapshot.js requires before it writes anything to sign.
     // What is missing doesn't stop the run: it tells the operator what to fix first. Nor does a check that keeps
     // failing, as verify-snapshot.js checks again. Until the Safe can pay, the steps leave out its batch file and hashes.
@@ -666,8 +670,8 @@ const main = async () => {
     } catch (error) {
       // without the API key that ethers puts in a failing request's URL
       const reason = redact(error.reason ?? error.message);
-      const problem = `Chain ${chain.chainId}: couldn't check the Safe's funds (${reason})`;
-      readiness = { problem, line: `  ⚠ ${problem}: verify-snapshot.js checks them before anything is signed` };
+      const problem = `Chain ${chain.chainId}: couldn't check that the Safe can pay for the seeding (${reason})`;
+      readiness = { problem, line: `  ⚠ ${problem}: verify-snapshot.js checks it before anything is signed` };
     }
     if (readiness) console.log(readiness.line);
     sinfo.unready = readiness?.problem;

@@ -1,11 +1,12 @@
 import assert from "assert/strict";
 import { readFileSync } from "fs";
 import { describe, it } from "node:test";
-import { BigNumber, Contract, constants } from "ethers";
+import { BigNumber, Contract, constants, utils } from "ethers";
 import { CHAINS, KIP_86_LP_POOLS } from "../../src/config.js";
 import { fetchJson } from "../../src/helpers/fetch-json.js";
 import { IPFS_GATEWAY } from "../../src/helpers/published-snapshots.js";
 import { assertClaimableOnChain, claimLeaf, safeSeedingReadiness, verifyMerkleProof } from "../../src/invariants.js";
+import { MULTI_SEND_CALL_ONLY, MULTI_SEND_CALL_ONLY_CODE_HASH } from "../../src/safe.js";
 import { providers } from "./providers.js";
 
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
@@ -101,14 +102,16 @@ describe("the August 2026 drop against the deployed MerkleRedeem", () => {
       }
     });
 
-    it(`has its seeding, simulated from the treasury Safe, answered with the revert the run reads, on chain ${chainId}`, async () => {
-      // How the RPC answers a call from a contract that reverts, which is how the run checks that a Safe can pay for
-      // its seeding: any other answer would fail every run once a Safe seeds the drops. Seeding nothing into a week
-      // already seeded reverts from the Safe whoever owns the MerkleRedeem: the Safe doesn't, or the week has a root.
+    it(`has the treasury Safe simulate its seeding, and answers with the outcome the run reads, on chain ${chainId}`, async () => {
+      // How the RPC answers a Safe's simulateAndRevert, which always reverts with how the simulated batch went: this
+      // is how the run checks that a Safe can pay for its seeding, and any answer it can't read would fail every run
+      // once a Safe seeds the drops. Seeding nothing into a week already seeded reverts as the Safe whoever owns the
+      // MerkleRedeem: the Safe doesn't, or the week has a root. The run reads that as the batch reverting, not as an
+      // answer it can't read.
       const chain = CHAINS.find((c) => c.chainId === chainId);
       const provider = providers[chainId];
       assert.notEqual(await provider.getCode(TREASURY_SAFE), "0x");
-      const { problem } = await safeSeedingReadiness({
+      const { problem, kind } = await safeSeedingReadiness({
         provider,
         chainId,
         token: chain.token,
@@ -118,10 +121,13 @@ describe("the August 2026 drop against the deployed MerkleRedeem", () => {
         root: published.root,
         amount: BigNumber.from(0),
       });
-      assert.match(
-        problem,
-        /reverts when simulated from the Safe .* \((Ownable: caller is not the owner|cannot rewrite merkle root)\)$/
-      );
+      assert.equal(kind, "reverts", problem);
+      assert.match(problem, /reverts when simulated as the Safe .* \(its batch gives no reason: /);
+    });
+
+    it(`holds MultiSendCallOnly 1.4.1's code where a Safe's seeding delegatecalls, on chain ${chainId}`, async () => {
+      const code = await providers[chainId].getCode(MULTI_SEND_CALL_ONLY);
+      assert.equal(utils.keccak256(code), MULTI_SEND_CALL_ONLY_CODE_HASH);
     });
   }
 });

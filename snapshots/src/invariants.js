@@ -1,7 +1,8 @@
 import { BigNumber, Contract, constants, utils } from "ethers";
 import { retry } from "./helpers/retry.js";
-// only for the name of each chain's token, in what safeSeedingReadiness reports
-import { networkOf } from "./seeding.js";
+import { MULTI_SEND_CALL_ONLY, MULTI_SEND_CALL_ONLY_CODE_HASH, safeTransaction } from "./safe.js";
+// the name of each chain's token, in what safeSeedingReadiness reports, and the calls it simulates
+import { networkOf, safeSeedingCalls } from "./seeding.js";
 
 /*
  * Invariants a run has to satisfy before anything leaves this machine. Each check re-derives what it
@@ -300,26 +301,38 @@ const MERKLE_REDEEM_ABI = [
   "function seedAllocations(uint256, bytes32, uint256)",
 ];
 
-const ERC20_ABI = [
-  "function balanceOf(address) view returns (uint256)",
-  "function allowance(address, address) view returns (uint256)",
-];
+const ERC20_ABI = ["function balanceOf(address) view returns (uint256)"];
 
 const SAFE_ABI = [
   "function VERSION() view returns (string)",
   "function getThreshold() view returns (uint256)",
   "function getOwners() view returns (address[])",
   "function nonce() view returns (uint256)",
+  "function getModulesPaginated(address start, uint256 pageSize) view returns (address[] array, address next)",
+  "function simulateAndRevert(address targetContract, bytes calldataPayload)",
 ];
+
+// Where a Safe's list of modules starts and ends (SENTINEL_MODULES in its ModuleManager), and how many are asked for:
+// one is already worth a warning.
+const SENTINEL_MODULES = "0x0000000000000000000000000000000000000001";
+const MODULES_PAGE = 10;
+// Where a Safe keeps its transaction guard: keccak256("guard_manager.guard.address"), GUARD_STORAGE_SLOT in its
+// GuardManager.
+const GUARD_STORAGE_SLOT = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
 
 /**
  * Checks who seeds a chain's drop: the MerkleRedeem's owner, as seedAllocations only takes a drop from its
  * owner, has to be the `owner` in config.js. An account with no code seeds it on the seeding page; a Safe has
  * its owners sign the seeding as a Safe transaction (see src/safe.js), which is only built for Safe 1.4.1, the
- * version the treasury Safe runs and its transaction hashes were checked against.
+ * version the treasury Safe runs and its transaction hashes were checked against. That transaction is a
+ * delegatecall to MultiSendCallOnly, which runs its code as the Safe: the chain has to hold, at its address, the
+ * code its 1.4.1 deployment has.
  *
- * @returns {Promise<{ kind: "account" } | { kind: "safe", threshold: number, owners: string[], nonce: number }>}
- *   For a Safe, its owners, how many of them sign, and the nonce of its next transaction.
+ * @returns {Promise<{ kind: "account" } | { kind: "safe", threshold: number, owners: string[], nonce: number,
+ *   modules: string[], moreModules: boolean, guard: string | null }>}
+ *   For a Safe, its owners, how many of them sign, the nonce of its next transaction, its first modules, each of which
+ *   can make the Safe send any transaction without its owners' signatures, whether it has more of them, and its
+ *   transaction guard, which can refuse a transaction the run's simulation accepts (see safeWarnings).
  */
 export async function assertSeeder({ provider, chainId, merkleRedeem, owner }) {
   const current = await retry(() => new Contract(merkleRedeem, MERKLE_REDEEM_ABI, provider).owner());
@@ -344,12 +357,56 @@ export async function assertSeeder({ provider, chainId, merkleRedeem, owner }) {
         ? `VERSION() failed (${failure.reason ?? failure.message}): it isn't a Safe, or the RPC failed`
         : `its VERSION() is ${version}, while the seeding is only built for Safe 1.4.1`)
   );
-  const [threshold, owners, nonce] = await Promise.all([
+  const [threshold, owners, nonce, [modules, nextModule], guardSlot, multiSendCode] = await Promise.all([
     retry(() => safe.getThreshold()),
     retry(() => safe.getOwners()),
     retry(() => safe.nonce()),
+    retry(() => safe.getModulesPaginated(SENTINEL_MODULES, MODULES_PAGE)),
+    retry(() => provider.getStorageAt(owner, GUARD_STORAGE_SLOT)),
+    retry(() => provider.getCode(MULTI_SEND_CALL_ONLY)),
   ]);
-  return { kind: "safe", threshold: threshold.toNumber(), owners, nonce: nonce.toNumber() };
+  check(
+    utils.keccak256(multiSendCode) === MULTI_SEND_CALL_ONLY_CODE_HASH,
+    `Chain ${chainId}: ${MULTI_SEND_CALL_ONLY} doesn't hold MultiSendCallOnly 1.4.1's code, which the Safe's ` +
+      "seeding would run as the Safe"
+  );
+  const guard = utils.getAddress(utils.hexDataSlice(utils.hexZeroPad(guardSlot, 32), 12));
+  return {
+    kind: "safe",
+    threshold: threshold.toNumber(),
+    owners,
+    nonce: nonce.toNumber(),
+    modules: [...modules],
+    // a full page that doesn't end the list
+    moreModules: nextModule !== SENTINEL_MODULES && nextModule !== constants.AddressZero,
+    guard: guard === constants.AddressZero ? null : guard,
+  };
+}
+
+/**
+ * The lines cli.js and verify-snapshot.js print about a Safe whose threshold of owners doesn't decide alone what it
+ * sends, none for any other: a module's transactions need none of the owners' signatures, and a guard can refuse a
+ * transaction as it is executed, which the simulation of a seeding doesn't go through.
+ *
+ * @returns {string[]}
+ */
+export function safeWarnings({ chainId, owner, seeder }) {
+  if (seeder.kind !== "safe") return [];
+  const lines = [];
+  if (seeder.modules.length) {
+    const count = `${seeder.moreModules ? "at least " : ""}${seeder.modules.length}`;
+    lines.push(
+      `  ⚠ Chain ${chainId}: the Safe ${owner} has ${count} module(s), ${seeder.modules.join(", ")}, ` +
+        "which can make it send any transaction without its owners' signatures"
+    );
+  }
+  if (seeder.guard) {
+    lines.push(
+      `  ⚠ Chain ${chainId}: the Safe ${owner} has a transaction guard, ${seeder.guard}, which can refuse a ` +
+        "seeding that succeeds when simulated"
+    );
+  }
+  return lines;
 }
 
 // MerkleRedeem's storage slot for weekMerkleRoots: Ownable's _owner takes slot 0 and token slot 1, as
@@ -487,25 +544,38 @@ function reasonOf({ message, data }) {
   return message;
 }
 
+// What the node passed on of a Safe's simulateAndRevert, which always reverts, with 32 bytes that say whether the
+// simulated transaction succeeded, 32 with the length of what it returned, then that: `{ success, returned }`, or
+// undefined when the answer's data isn't that.
+function simulationOf({ data }) {
+  if (typeof data !== "string" || !/^0x([0-9a-f]{2}){64,}$/i.test(data)) return undefined;
+  const [success, length] = [0, 32].map((start) => BigNumber.from(utils.hexDataSlice(data, start, start + 32)));
+  if (!(success.eq(0) || success.eq(1)) || !length.eq(utils.hexDataLength(data) - 64)) return undefined;
+  return { success: success.eq(1), returned: utils.hexDataSlice(data, 64) };
+}
+
 /**
- * Whether a Safe can seed a chain's week now: it holds the amount, has approved the MerkleRedeem to take it, and
- * seedAllocations succeeds when simulated from it at the latest block. Until then the seeding can't be executed
- * (GS013), and once signed it holds up the Safe's queue at its nonce: anything the Safe has to send first, such as its
- * wrap or an approval, then has to take that nonce in its place, and the seeding is signed again after it. Unlike the
+ * Whether a Safe can seed a chain's week now: it holds the amount, and its seeding, the batch that approves the amount
+ * to the MerkleRedeem and seeds the week, succeeds when simulated as the Safe at the latest block. The Safe simulates
+ * it itself: its simulateAndRevert makes the delegatecall to MultiSendCallOnly that executing the transaction makes,
+ * without the owners' signatures, the nonce or a guard, then reverts with the outcome, so nothing is kept. Until the Safe can seed, the seeding can't be
+ * executed (GS013), and once signed it holds up the Safe's queue at its nonce: anything the Safe has to send first,
+ * such as its wrap, then has to take that nonce in its place, and the seeding is signed again after it. Unlike the
  * checks above, it doesn't throw for what the Safe lacks, only when the RPC keeps failing.
  *
- * @returns {Promise<{ balance: BigNumber, allowance: BigNumber, problem: string | null, kind: string | null }>} What
- *   the Safe holds and has approved to the MerkleRedeem, and what keeps it from seeding, or null when nothing does, of
- *   the kind "funds" when the Safe holds or has approved less than the amount, else "reverts" when the simulated
- *   seeding reverts, or "answer" when it answers anything but 0x: funding the Safe only fixes the first.
+ * @returns {Promise<{ balance: BigNumber, problem: string | null, kind: string | null }>} What the Safe holds, and
+ *   what keeps it from seeding, or null when nothing does, of the kind "funds" when the Safe holds less than the
+ *   amount, else "reverts" when the simulated batch reverts, or "answer" when the simulation's outcome can't be read:
+ *   funding the Safe only fixes the first.
  */
 export async function safeSeedingReadiness({ provider, chainId, token, merkleRedeem, safe, week, root, amount }) {
   const erc20 = new Contract(token, ERC20_ABI, provider);
-  const data = new utils.Interface(MERKLE_REDEEM_ABI).encodeFunctionData("seedAllocations", [week, root, amount]);
-  // Sent as JSON-RPC: ethers' call() answers "0x", as if the seeding had succeeded, for a revert some nodes give as
-  // "0x". A revert is the node's answer, so only another failure is tried again.
+  const batch = safeTransaction(safeSeedingCalls({ token, merkleRedeem, week, root, amount }));
+  const data = new utils.Interface(SAFE_ABI).encodeFunctionData("simulateAndRevert", [batch.to, batch.data]);
+  // Sent as JSON-RPC, since the outcome is in the revert's data, which ethers' call() doesn't give. A revert is the
+  // node's answer, so only another failure is tried again.
   const simulate = () =>
-    provider.send("eth_call", [{ from: safe, to: merkleRedeem, data, value: "0x0" }, "latest"]).then(
+    provider.send("eth_call", [{ to: safe, data }, "latest"]).then(
       (answer) => ({ answer }),
       (error) => {
         const reverted = revertOf(error);
@@ -513,44 +583,41 @@ export async function safeSeedingReadiness({ provider, chainId, token, merkleRed
         return { reverted };
       }
     );
-  const [balance, allowance, { answer, reverted }] = await Promise.all([
-    retry(() => erc20.balanceOf(safe)),
-    retry(() => erc20.allowance(safe, merkleRedeem)),
-    retry(simulate),
-  ]);
+  const [balance, { answer, reverted }] = await Promise.all([retry(() => erc20.balanceOf(safe)), retry(simulate)]);
 
   const { token: symbol } = networkOf(chainId);
-  const short = [
-    balance.lt(amount) && `holds ${utils.formatEther(balance)} ${symbol}`,
-    allowance.lt(amount) && `has approved ${utils.formatEther(allowance)} ${symbol} to MerkleRedeem ${merkleRedeem}`,
-  ].filter(Boolean);
-  if (short.length) {
+  if (balance.lt(amount)) {
     const problem =
-      `Chain ${chainId}: the Safe ${safe} ${short.join(" and ")}, less than the ${utils.formatEther(amount)} ` +
-      `${symbol} that seeding week ${week} takes`;
-    return { balance, allowance, problem, kind: "funds" };
+      `Chain ${chainId}: the Safe ${safe} holds ${utils.formatEther(balance)} ${symbol}, less than the ` +
+      `${utils.formatEther(amount)} ${symbol} that seeding week ${week} takes`;
+    return { balance, problem, kind: "funds" };
   }
-  if (reverted) {
+  const simulation = reverted && simulationOf(reverted);
+  if (!simulation) {
+    const got = reverted ? `reverts with ${reverted.data ?? "no data"} (${reverted.message})` : `returns ${answer}`;
     const problem =
-      `Chain ${chainId}: seeding week ${week} reverts when simulated from the Safe ${safe} ` +
-      `(${reasonOf(reverted)})`;
-    return { balance, allowance, problem, kind: "reverts" };
+      `Chain ${chainId}: the Safe ${safe} ${got} when asked to simulate seeding week ${week}, which doesn't say ` +
+      "whether the seeding would succeed";
+    return { balance, problem, kind: "answer" };
   }
-  if (answer !== "0x") {
-    const problem = `Chain ${chainId}: seeding week ${week} returns ${answer} when simulated from the Safe ${safe}, not 0x`;
-    return { balance, allowance, problem, kind: "answer" };
+  if (!simulation.success) {
+    // MultiSendCallOnly reverts with nothing when one of its calls does, so there is rarely a reason to give
+    const reason =
+      reasonOf({ data: simulation.returned, message: null }) ??
+      (simulation.returned === "0x"
+        ? "its batch gives no reason: the token refuses the approval or the transfer, or the MerkleRedeem the seeding"
+        : `with ${simulation.returned}`);
+    const problem = `Chain ${chainId}: seeding week ${week} reverts when simulated as the Safe ${safe} (${reason})`;
+    return { balance, problem, kind: "reverts" };
   }
-  return { balance, allowance, problem: null, kind: null };
+  return { balance, problem: null, kind: null };
 }
-
-// 2^255 wei and up is the "unlimited" approval wallets offer, which the seeding page shows as such too
-const UNLIMITED = BigNumber.from(2).pow(255);
 
 /**
  * The check cli.js and verify-snapshot.js make of what pays for a chain's seeding, and the line they print about it.
  * There is none when an account seeds the week, which the seeding page checks itself, or the week is seeded already.
- * Otherwise it is whether the Safe can pay for it (see safeSeedingReadiness), with the line: ✓ with what the Safe holds
- * and has approved, or ⚠ with what keeps it from seeding, which verify-snapshot.js stops on.
+ * Otherwise it is whether the Safe can pay for it (see safeSeedingReadiness), with the line: ✓ with what the Safe
+ * holds, or ⚠ with what keeps it from seeding, which verify-snapshot.js stops on.
  *
  * @param {Object} options
  * @param {Object} options.chain The chain, of CHAINS, whose `owner` seeds the week.
@@ -562,7 +629,7 @@ const UNLIMITED = BigNumber.from(2).pow(255);
 export async function safeReadinessReport({ provider, chain, seeder, status, week, root, amount }) {
   if (seeder.kind !== "safe" || status === "seeded") return null;
   const { chainId, token, merkleRedeem, owner: safe } = chain;
-  const { balance, allowance, problem, kind } = await safeSeedingReadiness({
+  const { balance, problem, kind } = await safeSeedingReadiness({
     provider,
     chainId,
     token,
@@ -578,12 +645,11 @@ export async function safeReadinessReport({ provider, chain, seeder, status, wee
     return { problem, kind, line: `  ⚠ ${problem}: ${advice}verify-snapshot.js stops until that is fixed` };
   }
   const { token: symbol } = networkOf(chainId);
-  const approved = allowance.gte(UNLIMITED) ? "an unlimited amount" : `${utils.formatEther(allowance)} ${symbol}`;
   return {
     problem,
     kind,
     line:
-      `  ✓ Chain ${chainId}: the Safe ${safe} holds ${utils.formatEther(balance)} ${symbol} and has approved ` +
-      `${approved}, and seeding week ${week} succeeds when simulated from it`,
+      `  ✓ Chain ${chainId}: the Safe ${safe} holds ${utils.formatEther(balance)} ${symbol}, and the batch that ` +
+      `approves it and seeds week ${week} succeeds when simulated as the Safe`,
   };
 }

@@ -10,6 +10,7 @@ import {
   assertSeeder,
   assertSeedingWeek,
   assertSnapshotIntegrity,
+  safeWarnings,
   safeReadinessReport,
 } from "./invariants.js";
 import { executionSteps, seedingFiles } from "./seeding.js";
@@ -116,6 +117,7 @@ export async function verifySnapshots({
           ? `a Safe whose ${seeder.threshold} of ${seeder.owners.length} owners sign, at its nonce ${seeder.nonce}`
           : "an account")
     );
+    for (const warning of safeWarnings({ chainId: chain.chainId, owner: chain.owner, seeder })) log(warning);
     const readiness = await safeReadinessReport({
       provider,
       chain,
@@ -174,8 +176,8 @@ export async function verifySnapshots({
     }
     if (unready.some(({ kind }) => kind === "funds")) {
       lines.push(
-        "Fund it, and execute anything it sends itself first (a top-up's bridging on Ethereum and wrap on Gnosis, or a",
-        "new approval), as each takes the next nonce of that chain's Safe."
+        "Fund it, and execute anything it sends itself first (a top-up's bridging on Ethereum and wrap on Gnosis), as",
+        "each takes the next nonce of that chain's Safe."
       );
     }
     lines.push(

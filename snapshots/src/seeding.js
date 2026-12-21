@@ -1,6 +1,13 @@
 import { utils } from "ethers";
 import { basename, dirname, join } from "path";
-import { methodCall, safeTxHashes, transactionBuilderBatch, transactionBuilderLink } from "./safe.js";
+import {
+  MULTI_SEND_CALL_ONLY,
+  methodCall,
+  safeTransaction,
+  safeTxHashes,
+  transactionBuilderBatch,
+  transactionBuilderLink,
+} from "./safe.js";
 
 /*
  * The transaction that seeds a chain's drop, written out the way the owner's Trezor One shows it, so that a
@@ -186,9 +193,19 @@ function seededBySafe(seedings) {
 }
 
 /**
- * The Safe transaction that seeds each chain's week left to seed: a single seedAllocations call, which takes the
- * drop from the Safe, so the Safe has to hold it and to have approved its MerkleRedeem, once and for good. Only the
- * Safe's own seedings can spend that approval, since seedAllocations takes the drop from its caller, the owner.
+ * The two calls a Safe seeds a week with, each as methodCall returns it: the token's approve, of exactly the drop, to
+ * the MerkleRedeem, then seedAllocations. Both what the owners sign and what the run simulates are built from these.
+ */
+export const safeSeedingCalls = ({ token, merkleRedeem, week, root, amount }) => [
+  methodCall(token, "approve", [merkleRedeem, amount]),
+  methodCall(merkleRedeem, "seedAllocations", [week, root, amount]),
+];
+
+/**
+ * The Safe transaction that seeds each chain's week left to seed, a batch of two calls: the token's approve, of
+ * exactly the drop, to the chain's MerkleRedeem, then seedAllocations, which takes the drop from the Safe and so
+ * uses the approval up. The Safe has to hold the drop, and is left with no allowance behind. Safe{Wallet} sends a
+ * batch as a delegatecall to MultiSendCallOnly (see safeTransaction in src/safe.js).
  * None for a seeding the Safe can't pay for yet: signed, it would hold up the Safe's queue at its nonce.
  */
 function safeSeedings(seedings, period) {
@@ -199,22 +216,24 @@ function safeSeedings(seedings, period) {
   return seedings
     .filter(({ status, unready }) => status !== "seeded" && !unready)
     .map((seeding) => {
-      const { chainId, owner: safe, seeder, week, root, amount, merkleRedeem, file } = seeding;
+      const { chainId, owner: safe, seeder, week, root, amount, merkleRedeem, token, file } = seeding;
       const { name } = networkOf(chainId);
       if (!file) throw new Error(`The ${name} seeding has no snapshot file to write its batch next to`);
-      const call = methodCall(merkleRedeem, "seedAllocations", [week, root, amount]);
+      const calls = safeSeedingCalls({ token, merkleRedeem, week, root, amount });
+      const transaction = safeTransaction(calls);
       return {
         seeding,
-        call,
-        hashes: safeTxHashes({ chainId, safe, to: call.to, data: call.data, nonce: seeder.nonce }),
+        calls,
+        transaction,
+        hashes: safeTxHashes({ chainId, safe, nonce: seeder.nonce, ...transaction }),
         path: join(dirname(file), `safe-${name.toLowerCase()}-${period}.json`),
         batch: transactionBuilderBatch({
           chainId,
           safe,
           name: `PNK drop ${period}, ${name} week ${week}`,
-          description: `Seeds week ${week} on ${name} with the drop of ${basename(file)}.`,
+          description: `Approves and seeds week ${week} on ${name} with the drop of ${basename(file)}.`,
           createdAt,
-          calls: [call],
+          calls,
         }),
       };
     });
@@ -237,7 +256,7 @@ export function seedingFiles(seedings, { period } = {}) {
 
 /**
  * The steps when a Safe owns the MerkleRedeems: for each chain, what the Safe has to hold, its transaction,
- * imported into the Transaction Builder from the batch file, the call the way the Builder shows it, and the
+ * imported into the Transaction Builder from the batch file, both calls the way the Builder shows them, and the
  * hashes the owners' devices show when they sign it, at the Safe's next nonce, once the Safe can pay for it. The
  * chains don't wait on each other.
  */
@@ -248,19 +267,24 @@ function safeExecutionSteps(seedings, period) {
     // Safe{Wallet} offers the owner whose signature completes the threshold to execute the transaction at once,
     // which approves it on-chain (a pre-validated signature) through an execTransaction their device shows instead.
     lines.push(
-      "  Each owner checks the call in Safe{Wallet} against a second person's verify-snapshot.js output, and signs only",
-      "  if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that shows",
-      '  the fields, its data and nonce). The last owner to sign chooses "No, later": executing at once would approve it',
-      "  without these hashes. Then any owner executes it. Once the last owner has signed, anyone can execute the seeding",
-      "  whenever the Safe can pay, and only a transaction executed first at its nonce, such as a rejection, cancels it.",
-      "  The hashes are for the Safe's next nonce: if Safe{Wallet} gives the transaction a later one, run",
-      "  verify-snapshot.js again once the transactions before it are executed."
+      "  Each seeding is one Safe transaction of two actions: it approves the drop to the MerkleRedeem, then seeds the",
+      "  week, which takes exactly that. Safe{Wallet} sends a batch as a delegate call to its batching contract,",
+      `  MultiSendCallOnly 1.4.1, ${MULTI_SEND_CALL_ONLY}: don't sign a delegate call to any other address.`,
+      "  Whoever creates it leaves the approval's amount as imported where Safe{Wallet} offers to edit it, and doesn't",
+      "  pay the fee from the Safe: either makes another transaction, with other hashes than those below.",
+      "  Each owner checks both actions in Safe{Wallet} against a second person's verify-snapshot.js output, and signs",
+      "  only if Safe{Wallet} shows its safeTxHash and their device its domain and message hashes (or, on a device that",
+      '  shows the fields, its to, data, operation 1 and nonce). The last owner to sign chooses "No, later": executing',
+      "  at once would approve it without these hashes. Then any owner executes it. Once the last owner has signed,",
+      "  anyone can execute the seeding whenever the Safe can pay, and only a transaction executed first at its nonce,",
+      "  such as a rejection, cancels it. The hashes are for the Safe's next nonce: if Safe{Wallet} gives the",
+      "  transaction a later one, run verify-snapshot.js again once the transactions before it are executed."
     );
   }
   [1, 100].forEach((chainId, i) => {
     const seeding = seedings.find((candidate) => candidate.chainId === chainId);
     if (!seeding) return;
-    const { name, token, shortName } = networkOf(chainId);
+    const { name, token: symbol, shortName } = networkOf(chainId);
     if (seeding.status === "seeded") {
       lines.push(
         `  [${i + 1}] Week ${seeding.week} on ${name} is already seeded with this exact root: nothing to sign.`
@@ -269,9 +293,7 @@ function safeExecutionSteps(seedings, period) {
     }
     const { owner: safe, seeder, week, amount } = seeding;
     lines.push(
-      `  [Pre-req] The Safe holds at least ${utils.formatEther(
-        amount
-      )} ${token} on ${name}, approved to its MerkleRedeem`,
+      `  [Pre-req] The Safe holds at least ${utils.formatEther(amount)} ${symbol} on ${name}`,
       `  [${i + 1}] Seed week ${week} on ${name}, as the Safe ${utils.getAddress(safe)} (` +
         `${seeder.threshold} of ${seeder.owners.length} owners sign):`
     );
@@ -282,19 +304,30 @@ function safeExecutionSteps(seedings, period) {
       );
       return;
     }
-    const { call, hashes, path } = plans.find((plan) => plan.seeding === seeding);
-    const { contractMethod, contractInputsValues: values } = call.transaction;
-    const shown = (input, type) =>
-      type === "uint256" && input !== "_week"
-        ? `${values[input]} (${utils.formatEther(values[input])})`
-        : values[input];
+    const { calls, transaction, hashes, path } = plans.find((plan) => plan.seeding === seeding);
+    // what each address the calls name is
+    const known = new Map([
+      [utils.getAddress(seeding.merkleRedeem), `${name}'s MerkleRedeem`],
+      [utils.getAddress(seeding.token), symbol],
+    ]);
+    const shown = (type, input, value) => {
+      if (type === "address") return `${value} (${known.get(value) ?? "unknown"})`;
+      if (type === "uint256" && input !== "_week") return `${value} (${utils.formatEther(value)})`;
+      return value;
+    };
     lines.push(
       `      In its Transaction Builder, drag in ${path}, then Create batch and Send batch:`,
-      `      ${transactionBuilderLink(shortName, safe)}`,
-      `      seedAllocations, on ${name}'s MerkleRedeem ${call.to}`,
-      ...contractMethod.inputs.map(({ name: input, type }) => `           ${input}: ${shown(input, type)}`),
-      `      As its transaction ${seeder.nonce}, a call to the MerkleRedeem with no value:`,
-      `           data:         ${call.data}`,
+      `      ${transactionBuilderLink(shortName, safe)}`
+    );
+    calls.forEach(({ to, transaction: { contractMethod, contractInputsValues: values } }, call) => {
+      lines.push(`      ${call + 1}. ${contractMethod.name}, on ${known.get(to) ?? "unknown"} ${to}`);
+      for (const { name: input, type } of contractMethod.inputs) {
+        lines.push(`           ${input}: ${shown(type, input, values[input])}`);
+      }
+    });
+    lines.push(
+      `      As its transaction ${seeder.nonce}, a delegate call to MultiSendCallOnly ${transaction.to} with no value:`,
+      `           data:         ${transaction.data}`,
       `           domain hash:  ${hashes.domainHash}`,
       `           message hash: ${hashes.messageHash}`,
       `           safeTxHash:   ${hashes.safeTxHash}`

@@ -1,5 +1,11 @@
 import { BigNumber, constants, utils } from "ethers";
+import { readFileSync } from "fs";
 import { claimLeaf, verifyMerkleProof } from "../../src/invariants.js";
+
+// MultiSendCallOnly 1.4.1's address and runtime code, which a Safe's batch is a delegatecall to
+export const MULTI_SEND_CALL_ONLY = JSON.parse(
+  readFileSync(new URL("../fixtures/multi-send-call-only-1.4.1.json", import.meta.url), "utf8")
+);
 
 /** Thrown by a fake contract function to make the call revert, with `data` as the revert data. */
 export class Revert extends Error {
@@ -63,6 +69,8 @@ export class FakeChain {
     this.head = head;
     this.timestampOf = timestampOf;
     this.contracts = new Map();
+    this.codes = new Map();
+    this.slots = new Map();
     this.logs = [];
     this.calls = [];
     // How send() fails an eth_call that reverts: with the node's JSON-RPC error for the revert data, by default code 3
@@ -137,9 +145,25 @@ export class FakeChain {
     return Promise.resolve({ chainId: this.chainId, name: "fake" });
   }
 
-  // A fake contract has code, any other address none.
+  /** Gives `address` the runtime code `code`, for what reads it rather than calls it. */
+  setCode(address, code) {
+    this.codes.set(address.toLowerCase(), code);
+  }
+
+  /** Writes `value` into the storage `slot` of `address`, for what reads it rather than calls it. */
+  setStorageAt(address, slot, value) {
+    this.slots.set(`${address.toLowerCase()}:${slot}`, utils.hexZeroPad(value, 32));
+  }
+
+  // What a slot was given, or else zero.
+  getStorageAt(address, slot) {
+    return Promise.resolve(this.slots.get(`${address.toLowerCase()}:${slot}`) ?? constants.HashZero);
+  }
+
+  // The code an address was given, or else some for a fake contract and none for any other address.
   getCode(address) {
-    return Promise.resolve(this.contracts.has(address.toLowerCase()) ? "0x00" : "0x");
+    const key = address.toLowerCase();
+    return Promise.resolve(this.codes.get(key) ?? (this.contracts.has(key) ? "0x00" : "0x"));
   }
 
   getBlockNumber() {
@@ -209,6 +233,7 @@ const WEEK_MERKLE_ROOTS_SLOT = 2;
 const ERC20_ABI = [
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address, address) view returns (uint256)",
+  "function approve(address, uint256) returns (bool)",
   "function transferFrom(address, address, uint256) returns (bool)",
 ];
 const erc20 = new utils.Interface(ERC20_ABI);
@@ -253,22 +278,64 @@ export function fakeMerkleRedeem(chain, address, { token, owner, roots = {} } = 
 /**
  * Deploys a fake ERC-20 at `address`: `balances` is what each account holds, and `allowances` what each has approved
  * each spender, by checksummed address. Its transferFrom moves nothing, and answers false when the sender holds, or has
- * approved the caller, less than the amount. `functions` replaces any of them.
+ * approved the caller, less than the amount. Its approve lasts as long as the simulation it is made in: a fake Safe's
+ * simulateAndRevert keeps a batch's approvals for the batch's later calls. `functions` replaces any of them.
  */
 export function fakeToken(chain, address, { balances = {}, allowances = {}, functions = {} } = {}) {
   const balanceOf = (account) => BigNumber.from(balances[account] ?? 0);
-  const allowance = (account, spender) => BigNumber.from(allowances[account]?.[spender] ?? 0);
+  const allowance = (account, spender, approvals = {}) =>
+    BigNumber.from(approvals[`${account}:${spender}`] ?? allowances[account]?.[spender] ?? 0);
   return chain.contract(address, ERC20_ABI, {
     balanceOf: ([account]) => balanceOf(account),
-    allowance: ([account, spender]) => allowance(account, spender),
-    transferFrom: ([sender, , amount], { from }) =>
-      balanceOf(sender).gte(amount) && allowance(sender, utils.getAddress(from)).gte(amount),
+    allowance: ([account, spender], { approvals }) => allowance(account, spender, approvals),
+    approve: ([spender, amount], { from, approvals }) => {
+      if (approvals) approvals[`${utils.getAddress(from)}:${spender}`] = amount;
+      return true;
+    },
+    transferFrom: ([sender, , amount], { from, approvals }) =>
+      balanceOf(sender).gte(amount) && allowance(sender, utils.getAddress(from), approvals).gte(amount),
     ...functions,
   });
 }
 
-/** Deploys a fake Safe at `address`, of `version`, whose `threshold` of `owners` sign its next transaction, `nonce`. */
-export function fakeSafe(chain, address, { version = "1.4.1", threshold, owners, nonce }) {
+const multiSend = new utils.Interface(["function multiSend(bytes transactions)"]);
+// where a Safe's list of modules ends, and the storage slot of its transaction guard
+const SENTINEL_MODULES = "0x0000000000000000000000000000000000000001";
+export const GUARD_STORAGE_SLOT = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
+
+// The calls MultiSendCallOnly's multiSend was given, packed as operation (1 byte), to (20), value (32), the data's
+// length (32), then the data.
+function unpackMultiSend(transactions) {
+  const calls = [];
+  for (let at = 0; at < utils.hexDataLength(transactions); ) {
+    const length = BigNumber.from(utils.hexDataSlice(transactions, at + 53, at + 85)).toNumber();
+    calls.push({
+      operation: Number(utils.hexDataSlice(transactions, at, at + 1)),
+      to: utils.getAddress(utils.hexDataSlice(transactions, at + 1, at + 21)),
+      data: utils.hexDataSlice(transactions, at + 85, at + 85 + length),
+    });
+    at += 85 + length;
+  }
+  return calls;
+}
+
+/**
+ * Deploys a fake Safe at `address`, of `version`, whose `threshold` of `owners` sign its next transaction, `nonce`,
+ * with `modules` enabled and `guard` as its transaction guard, if any, and MultiSendCallOnly 1.4.1's code at its
+ * address, unless `multiSendCode` gives another. Asked for a page of modules, it gives the first of them, and the
+ * list's end, the sentinel, only when the page holds them all, the last module otherwise. As
+ * a Safe does, its simulateAndRevert always reverts, with whether the delegatecall succeeded, the length of what it
+ * returned, and that. It only knows the delegatecall Safe{Wallet} makes of a batch, to MultiSendCallOnly's multiSend,
+ * whose calls it makes from the Safe, one after the other, each seeing the approvals of those before it: as
+ * MultiSendCallOnly, it fails with nothing returned once a call reverts or isn't a plain call.
+ */
+export function fakeSafe(
+  chain,
+  address,
+  { version = "1.4.1", threshold, owners, nonce, modules = [], guard, multiSendCode = MULTI_SEND_CALL_ONLY.code }
+) {
+  chain.setCode(MULTI_SEND_CALL_ONLY.address, multiSendCode);
+  if (guard) chain.setStorageAt(address, GUARD_STORAGE_SLOT, guard);
   return chain.contract(
     address,
     [
@@ -276,8 +343,30 @@ export function fakeSafe(chain, address, { version = "1.4.1", threshold, owners,
       "function getThreshold() view returns (uint256)",
       "function getOwners() view returns (address[])",
       "function nonce() view returns (uint256)",
+      "function getModulesPaginated(address start, uint256 pageSize) view returns (address[] array, address next)",
+      "function simulateAndRevert(address targetContract, bytes calldataPayload)",
     ],
-    { VERSION: () => version, getThreshold: () => threshold, getOwners: () => owners, nonce: () => nonce }
+    {
+      VERSION: () => version,
+      getThreshold: () => threshold,
+      getOwners: () => owners,
+      nonce: () => nonce,
+      getModulesPaginated: ([, pageSize]) => {
+        const page = modules.slice(0, pageSize.toNumber());
+        return [page, page.length < modules.length ? page[page.length - 1] : SENTINEL_MODULES];
+      },
+      simulateAndRevert: ([target, payload], context) => {
+        let success = false;
+        if (target === utils.getAddress(MULTI_SEND_CALL_ONLY.address)) {
+          const [transactions] = multiSend.decodeFunctionData("multiSend", payload);
+          const simulation = { ...context, from: address, approvals: {} };
+          success = unpackMultiSend(transactions).every(
+            ({ operation, to, data }) => operation === 0 && chain.execute(to, data, simulation).success
+          );
+        }
+        throw new Revert(utils.defaultAbiCoder.encode(["bool", "uint256"], [success, 0]));
+      },
+    }
   );
 }
 

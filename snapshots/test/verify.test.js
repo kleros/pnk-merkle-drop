@@ -1,6 +1,6 @@
 import assert from "assert/strict";
 import { describe, it } from "node:test";
-import { BigNumber, utils } from "ethers";
+import { BigNumber, constants, utils } from "ethers";
 import { CHAINS } from "../src/config.js";
 import { executionSteps } from "../src/seeding.js";
 import { verifySnapshots } from "../src/verify.js";
@@ -45,11 +45,20 @@ describe("verify-snapshot.js", () => {
 
   /**
    * Both chains right before the seedings, the previous weeks seeded. The MerkleRedeems are owned by a Safe 1.4.1 that
-   * holds each chain's drop and has approved exactly that, or by the accounts in config.js, as today, if `safe` is
-   * false. By chain ID, `balance` and `allowance` change what the owner holds and has approved, `token` replaces
-   * functions of the chain's token, and `seeded` lists the chains whose week already holds the file's root.
+   * holds each chain's drop and has approved nothing, or by the accounts in config.js, as today, if `safe` is false.
+   * By chain ID, `balance` changes what the owner holds and `allowance` what it has approved, `token` replaces
+   * functions of the chain's token, `modules` gives the Safe modules and `guard` a guard, and `seeded` lists the
+   * chains whose week already holds the file's root.
    */
-  const chainsWith = ({ safe = true, balance = {}, allowance = {}, token = {}, seeded = [] } = {}) => {
+  const chainsWith = ({
+    safe = true,
+    balance = {},
+    allowance = {},
+    token = {},
+    modules = {},
+    guard = {},
+    seeded = [],
+  } = {}) => {
     const chains = CHAINS.map((chain) => ({ ...chain, owner: safe ? SAFE : chain.owner }));
     const providers = {};
     for (const chain of chains) {
@@ -63,10 +72,12 @@ describe("verify-snapshot.js", () => {
       fakeMerkleRedeem(provider, chain.merkleRedeem, { token: chain.token, owner, roots });
       fakeToken(provider, chain.token, {
         balances: { [owner]: balance[chainId] ?? amount },
-        allowances: { [owner]: { [utils.getAddress(chain.merkleRedeem)]: allowance[chainId] ?? amount } },
+        allowances: { [owner]: { [utils.getAddress(chain.merkleRedeem)]: allowance[chainId] ?? 0 } },
         functions: token[chainId],
       });
-      if (safe) fakeSafe(provider, SAFE, { threshold: 3, owners, nonce });
+      if (safe) {
+        fakeSafe(provider, SAFE, { threshold: 3, owners, nonce, modules: modules[chainId], guard: guard[chainId] });
+      }
       // each JSON-RPC request, in `sent`
       const send = provider.send.bind(provider);
       provider.sent = [];
@@ -94,59 +105,77 @@ describe("verify-snapshot.js", () => {
     return run;
   };
 
-  // whether anything asked a chain what pays for its seeding: its token, or an eth_call from anyone
+  // whether anything asked a chain what pays for its seeding: its token, or the Safe to simulate anything
   const askedAboutFunds = ({ chains, providers }) =>
     chains.some(
       ({ chainId, token }) =>
         providers[chainId].calls.some(({ to }) => to.toLowerCase() === token.toLowerCase()) ||
-        providers[chainId].sent.some(([, [transaction]]) => transaction.from !== undefined)
+        providers[chainId].sent.some(([, [transaction]]) => transaction.to.toLowerCase() === SAFE.toLowerCase())
     );
-  const ready = (chainId, approved) => {
+  const ready = (chainId) => {
     const { week, amount } = drops[chainId];
     const held = `${utils.formatEther(amount)} ${chainId === 1 ? "PNK" : "stPNK"}`;
     return (
-      `  ✓ Chain ${chainId}: the Safe ${SAFE} holds ${held} and has approved ${approved ?? held}, and seeding week ` +
-      `${week} succeeds when simulated from it`
+      `  ✓ Chain ${chainId}: the Safe ${SAFE} holds ${held}, and the batch that approves it and seeds week ${week} ` +
+      "succeeds when simulated as the Safe"
     );
   };
 
-  it("writes the Safe's batch file and prints its steps once the Safe holds and has approved the drop", async () => {
+  it("writes the Safe's batch file and prints its steps once the Safe holds the drop, whatever it has approved", async () => {
     const chains = chainsWith();
     const run = verify(chains, [1]);
     await run.done;
     assert.ok(run.logged.includes(ready(1)));
+    assert.ok(askedAboutFunds(chains));
     assert.deepEqual(
       run.written.map(({ path }) => path),
       [".cache/safe-ethereum-2026-11.json"]
     );
-    const [{ contractInputsValues }] = JSON.parse(run.written[0].contents).transactions;
-    assert.deepEqual(contractInputsValues, {
-      _week: "69",
-      _merkleRoot: snapshots[1].merkleTree.root,
-      _totalAllocation: "2754101425474972269659722",
-    });
+    // the approval of exactly the drop to the MerkleRedeem, then the seeding
+    assert.deepEqual(
+      JSON.parse(run.written[0].contents).transactions.map(({ to, contractInputsValues }) => [
+        to,
+        contractInputsValues,
+      ]),
+      [
+        [
+          utils.getAddress(CHAINS[0].token),
+          { _spender: utils.getAddress(CHAINS[0].merkleRedeem), _amount: "2754101425474972269659722" },
+        ],
+        [
+          utils.getAddress(CHAINS[0].merkleRedeem),
+          { _week: "69", _merkleRoot: snapshots[1].merkleTree.root, _totalAllocation: "2754101425474972269659722" },
+        ],
+      ]
+    );
     assert.ok(run.logged.includes("Execution Steps:"));
     assert.ok(run.logged.some((line) => line.startsWith("           safeTxHash:   0x")));
-    // and both chains' files at once
+    assert.ok(!run.logged.some((line) => line.includes("module")));
+    // and both chains' files at once, the same whatever the Safe had approved before: a wei, or all there is
     const both = verify(chainsWith());
     await both.done;
     assert.deepEqual(
       both.written.map(({ path }) => path),
       [".cache/safe-ethereum-2026-11.json", ".cache/safe-gnosis-2026-11.json"]
     );
+    for (const approved of [1, constants.MaxUint256]) {
+      const again = verify(chainsWith({ allowance: { 1: approved, 100: approved } }));
+      await again.done;
+      assert.deepEqual(again.written, both.written);
+    }
   });
 
   it("stops, before writing or printing anything to sign, until the Safe can pay, and says what it lacks", async () => {
-    const run = verify(chainsWith({ allowance: { 1: drops[1].amount.sub(1) } }), [1]);
+    const run = verify(chainsWith({ balance: { 1: drops[1].amount.sub(1) } }), [1]);
     await assert.rejects(run.done, (error) => {
       assert.equal(
         error.message,
         [
           "The files passed every check above, but a Safe can't seed yet:",
-          `  Chain 1: the Safe ${SAFE} has approved 2754101.425474972269659721 PNK to MerkleRedeem ` +
-            `${CHAINS[0].merkleRedeem}, less than the 2754101.425474972269659722 PNK that seeding week 69 takes.`,
-          "Fund it, and execute anything it sends itself first (a top-up's bridging on Ethereum and wrap on Gnosis, or a",
-          "new approval), as each takes the next nonce of that chain's Safe.",
+          `  Chain 1: the Safe ${SAFE} holds 2754101.425474972269659721 PNK, less than the ` +
+            "2754101.425474972269659722 PNK that seeding week 69 takes.",
+          "Fund it, and execute anything it sends itself first (a top-up's bridging on Ethereum and wrap on Gnosis), as",
+          "each takes the next nonce of that chain's Safe.",
           "Then run verify-snapshot.js again. A chain's file can be verified alone, so one chain needn't wait for the other.",
         ].join("\n")
       );
@@ -158,7 +187,7 @@ describe("verify-snapshot.js", () => {
   });
 
   it("writes no chain's batch file while one chain's Safe can't seed, and has a revert looked into", async () => {
-    // Gnosis's Safe holds and has approved its drop, but its token refuses the transfer
+    // Gnosis's Safe holds its drop, but its token refuses the transfer
     const refusing = () => {
       throw new Revert();
     };
@@ -168,8 +197,9 @@ describe("verify-snapshot.js", () => {
         error.message,
         [
           "The files passed every check above, but a Safe can't seed yet:",
-          `  Chain 100: seeding week 64 reverts when simulated from the Safe ${SAFE} (execution reverted): find out ` +
-            "why before anyone signs.",
+          `  Chain 100: seeding week 64 reverts when simulated as the Safe ${SAFE} (its batch gives no reason: the ` +
+            "token refuses the approval or the transfer, or the MerkleRedeem the seeding): find out why before anyone " +
+            "signs.",
           "Then run verify-snapshot.js again. A chain's file can be verified alone, so one chain needn't wait for the other.",
         ].join("\n")
       );
@@ -181,9 +211,27 @@ describe("verify-snapshot.js", () => {
     assert.ok(!run.logged.includes("Execution Steps:"));
   });
 
+  it("warns of a Safe's module and of its guard above its steps, without stopping", async () => {
+    const module = "0x0DA0C3e52C977Ed3cBc641fF02DD271c3ED55aFe";
+    const run = verify(chainsWith({ modules: { 100: [module] }, guard: { 1: module } }));
+    await run.done;
+    const warnings = [
+      `  ⚠ Chain 1: the Safe ${SAFE} has a transaction guard, ${module}, which can refuse a seeding that succeeds ` +
+        "when simulated",
+      `  ⚠ Chain 100: the Safe ${SAFE} has 1 module(s), ${module}, which can make it send any transaction without ` +
+        "its owners' signatures",
+    ];
+    assert.deepEqual(
+      run.logged.filter((line) => /module|guard/.test(line)),
+      warnings
+    );
+    assert.ok(run.logged.indexOf(warnings[1]) < run.logged.indexOf("Execution Steps:"));
+    assert.equal(run.written.length, 2);
+  });
+
   it("checks no funds when an account seeds, as today, and prints the account's steps only", async () => {
     // the accounts hold nothing, which the seeding page checks when they sign
-    const chains = chainsWith({ safe: false, balance: { 1: 0, 100: 0 }, allowance: { 1: 0, 100: 0 } });
+    const chains = chainsWith({ safe: false, balance: { 1: 0, 100: 0 } });
     const run = verify(chains);
     await run.done;
     assert.ok(!askedAboutFunds(chains));

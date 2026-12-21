@@ -13,9 +13,10 @@
  * page `node sign.js` serves, and the transaction the way the hardware wallet will show it, to hold against
  * the device when signing. When a Safe owns the MerkleRedeems, it writes the Safe's Transaction Builder batch
  * files next to the snapshot files instead, and prints the hashes its owners' devices have to show, but only
- * once each chain's Safe can pay for its week left to seed: it holds and has approved the drop, and the
- * seeding succeeds when simulated from it. Until then it stops before writing or printing any of them, as a
- * seeding signed before the Safe can pay can't be executed, and holds up the Safe's queue at its nonce.
+ * once each chain's Safe can pay for its week left to seed: it holds the drop, and the seeding, a batch that
+ * approves the drop and seeds the week, succeeds when simulated as the Safe. Until then it stops before writing
+ * or printing any of them, as a seeding signed before the Safe can pay can't be executed, and holds up the Safe's
+ * queue at its nonce.
  *
  * It doesn't repeat the run's reward, supply or KIP-86 checks, and it takes the stakes and the adjusted
  * supply from the files, so a file that is wrong but consistent with itself passes, whether its inputs
