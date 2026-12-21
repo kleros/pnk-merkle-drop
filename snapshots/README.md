@@ -4,11 +4,13 @@ This utility generates the monthly snapshots for the PNK airdrop — one per cha
 juror's claimable amount as a merkle tree — pins them to IPFS, and prints the transactions that
 seed the drops on-chain.
 
-The run can be started from GitHub: once a period is over, someone dispatches the
-[Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) with it, and the run's page
-shows the results (supply and KIP-86 figures, reward, IPFS URLs) and keeps the snapshot files. The
-credentials come from the repository's Actions secrets: the [.env.example](.env.example) names
-except `SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose public URL is set in the workflow itself. Everything
+The run happens on GitHub: on the 1st of each month the
+[Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs for the month that just
+closed, and says in Slack how it went. The run's page shows the results (supply and KIP-86 figures,
+reward, IPFS URLs) and keeps the snapshot files. The workflow can also be dispatched by hand, which
+is what to do when the schedule didn't fire. The credentials come from the repository's Actions
+secrets: the [.env.example](.env.example) names except `SUBGRAPH_KLEROS_DISPLAY_MAINNET`, whose
+public URL is set in the workflow itself, plus `SLACK_WEBHOOK_URL` for the message. Everything
 under [After the run](#after-the-run) stays manual, starting from the IPFS URLs on the run's page.
 Running locally as described below still works and shares nothing with the workflow except the
 secrets' values. See [Automation](#automation).
@@ -68,7 +70,7 @@ Options:
   --period      The period to generate, as YYYY-MM. Defaults to the calendar
                 month before the run, resolved when it starts. Pass it to
                 regenerate an older period. The monthly workflow passes the
-                one it was dispatched with.                             [string]
+                one it runs for.                                        [string]
   --lastamount  The amount of tokens, in wei, that were distributed in the
                 last period. Defaults to the sum read back from all of the
                 last period's published snapshots.                      [string]
@@ -79,8 +81,8 @@ Options:
 ```
 
 `--period` pins the period instead of taking it from the calendar when the run starts: to
-regenerate an older one, or to run the one the [workflow](#automation) was dispatched with, so that
-re-running one of its runs generates the same period, even in a later month. It refuses a period
+regenerate an older one, or to run the one the [workflow](#automation) resolved when its run
+started, so that the period can't change under a run that crosses midnight. It refuses a period
 that has not finished yet, or one before the September 2025 anchor the reward schedule counts from.
 
 ## The reward formula
@@ -183,20 +185,40 @@ The run ends with everything needed to make the drop claimable:
 ## Automation
 
 The [Monthly Snapshot workflow](../.github/workflows/monthly-snapshot.yml) runs `yarn test:live` and
-then `cli.js`, as a local run does, with master's code and the repository's secrets, when someone
-dispatches it from master (Actions → Monthly Snapshot → Run workflow) with the period, usually the
-month that just closed; `lastamount` and `force` are the escape hatches above. The run's page shows
-what `cli.js` reported from `[1/4]` on, KIP-86 figures, reward and IPFS URLs included, and keeps the
-snapshot files, and only those, for 90 days. It leaves out the execution steps, which stay in the
-log: they are signed from what `verify-snapshot.js` prints on a second person's machine (see
-[Signing](#signing)). Nor does it keep a Safe's batch files: `verify-snapshot.js` writes them there
-too, once the Safe can pay (see [Seeding from a Safe](#seeding-from-a-safe)). Seeding and the
-kleros/court PR above stay manual.
+then `cli.js`, as a local run does, with master's code and the repository's secrets. It starts by
+itself at 03:41 UTC on the 1st of each month, for the month that just closed, and it can be
+dispatched from master (Actions → Monthly Snapshot → Run workflow): with no period for the month
+before the current one, or with a period to generate that one; `lastamount` and `force` are the
+escape hatches above. The run's page shows what `cli.js` reported from `[1/4]` on, KIP-86 figures,
+reward and IPFS URLs included, and keeps the snapshot files, and only those, for 90 days. It leaves
+out the execution steps, which stay in the log: they are signed from what `verify-snapshot.js`
+prints on a second person's machine (see [Signing](#signing)). Nor does it keep a Safe's batch
+files: `verify-snapshot.js` writes them there too, once the Safe can pay (see
+[Seeding from a Safe](#seeding-from-a-safe)). Seeding and the kleros/court PR above stay manual.
 
-It has no schedule, on purpose: the run is the first of the steps someone takes that day anyway,
-and a schedule fails silently. GitHub disables a public repository's scheduled workflows after 60
-days without activity, which this one regularly goes, and says it can drop a scheduled run. A late
-run loses nothing, since every chain read is pinned to the period's last block. Periods still go in
+**The Slack message.** A second job posts how the run went to the Slack incoming webhook in the
+`SLACK_WEBHOOK_URL` secret, whose channel is chosen where the webhook is created: that the
+snapshots are generated, with their IPFS URLs and what comes next, or that the run failed or was
+cancelled, with a link to it. The message carries no line of the run's log, since an RPC error
+quotes the keyed URL it failed on. Without the secret, a scheduled run fails in that job, after
+generating, and a dispatched one warns on its page that nobody was told.
+
+**With no Slack message by 06:00 UTC on the 1st**, someone opens Actions → Monthly Snapshot. If a
+run is there, its page says where it is or what stopped it. If none is, the schedule didn't fire,
+and they dispatch the workflow. GitHub doesn't promise a scheduled run: it can delay or drop one
+when it is busy, and it disables a public repository's scheduled workflows after 60 days without
+repository activity, which this repository has gone. Nothing here prevents that. If the workflow's
+page says it is disabled, enable it there, then dispatch it. GitHub emails a failed scheduled run to
+one person only (whoever created the workflow, last changed its schedule or last enabled it), which
+is why the message goes to Slack.
+
+After a run that failed, run the workflow again once the cause is fixed. Re-running the failed run
+from its page only helps if nothing in the repository had to change: a re-run uses the commit the
+run had.
+
+A late run loses nothing, since every chain read is pinned to the period's last block. A run
+without a period takes it from the clock when it starts, so re-running such a run in a later month
+generates a later period: for an older period, dispatch the workflow with it. Periods still go in
 order: a run reads the previous period's published snapshots, and stops unless the previous week is
 seeded.
 

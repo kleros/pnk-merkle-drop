@@ -1,20 +1,31 @@
 name: Monthly Snapshot
 # so each run is identifiable by its period in the Actions run list
-run-name: Monthly Snapshot ${{ inputs.period }}
+run-name: Monthly Snapshot ${{ inputs.period || '(the month before)' }}
 
 # Generates the monthly PNK airdrop snapshots (see snapshots/README.md) and pins them
 # to IPFS via Filebase, from master's code and the repository's secrets rather than
-# from someone's machine. Someone dispatches it once a period is over, as they then
-# take it from there: the run's summary has the KIP-86 figures, the reward and the
-# IPFS URLs; verifying, seeding and the kleros/court PR stay manual (see "After the
-# run" in snapshots/README.md).
+# from someone's machine. It runs by itself on the 1st of each month, for the month
+# that just closed, and can be dispatched by hand: when the schedule didn't fire, for
+# another period, or with the escape hatches. The run's summary has the KIP-86
+# figures, the reward and the IPFS URLs, and a second job says in Slack how the run
+# went; verifying, seeding and the kleros/court PR stay manual (see "After the run"
+# in snapshots/README.md).
 
 on:
+  schedule:
+    # 03:41 UTC on the 1st of every month. Every chain read is pinned to the period's last block, so
+    # a later start changes nothing about the output. The hours after midnight give the stake
+    # subgraphs time to index past the period, without which the run stops, and the odd minute keeps
+    # clear of the start of the hour, when GitHub delays or drops scheduled runs. GitHub doesn't
+    # promise the run, and disables the schedule of a public repository that goes 60 days without
+    # activity: with no Slack message by 06:00 UTC on the 1st, someone looks at the workflow's runs
+    # and dispatches it if there is none (see "Automation" in snapshots/README.md).
+    - cron: "41 3 1 * *"
   workflow_dispatch:
     inputs:
       period:
-        description: "Period to generate, as YYYY-MM — the month just closed, usually"
-        required: true
+        description: "Period to generate, as YYYY-MM — empty for the month before this one"
+        required: false
         type: string
       lastamount:
         description: "Total dropped last period, in wei — bypasses the snapshots.json lookup (see snapshots/README.md)"
@@ -29,11 +40,23 @@ on:
 permissions:
   contents: read
 
+# Runs wait for each other instead of running together. Two runs of a period make the same files, so
+# this only keeps the run list and Slack readable. `queue: max` keeps every run that waits: by default
+# only one does, and a newer one cancels it before any of its steps has run.
+concurrency:
+  group: monthly-snapshot
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   snapshot:
     # never on a fork
     if: github.repository == 'kleros/pnk-merkle-drop'
     runs-on: ubuntu-latest
+    outputs:
+      period: ${{ steps.period.outputs.period }}
+      generated: ${{ steps.generate.outcome }}
+      ipfs: ${{ steps.ipfs.outputs.urls }}
     defaults:
       run:
         # An explicit `shell: bash` makes GitHub run steps with `-o pipefail`
@@ -43,13 +66,42 @@ jobs:
     steps:
       # What a run publishes is made by master's reviewed code, so a dispatch from another branch or a tag
       # fails here and says why, where a job-level condition would skip the job without a word. It doesn't
-      # keep the secrets from other branches: repository secrets reach every branch's workflows.
+      # keep the secrets from other branches: repository secrets reach every branch's workflows. A
+      # scheduled run is always master's.
       - name: Check the branch
         run: |
           if [ "$GITHUB_REF" != "refs/heads/master" ]; then
             echo "::error::Dispatch the workflow from master, not $GITHUB_REF"
             exit 1
           fi
+
+      # Decided here, once, and handed to cli.js, so that the run's name in Slack and what cli.js generates
+      # can't differ, even for a run that crosses midnight. A scheduled run has no inputs, so its period is
+      # the month before the one it starts in, as is a dispatch's without one. That is read off the clock:
+      # re-running such a run in a later month generates the month before that one, so an older period is
+      # dispatched with `period`, which a re-run keeps.
+      - name: Resolve the period
+        id: period
+        env:
+          PERIOD_INPUT: ${{ inputs.period }}
+        run: |
+          if [ -n "$PERIOD_INPUT" ]; then
+            period="$PERIOD_INPUT"
+          else
+            now=$(date -u +%Y-%m)
+            year=$((10#${now%-*}))
+            month=$((10#${now#*-} - 1))
+            if [ "$month" -eq 0 ]; then year=$((year - 1)); month=12; fi
+            period=$(printf '%04d-%02d' "$year" "$month")
+          fi
+          # the whole value: it goes into the job's outputs, the artifact's name and the Slack message
+          # without repeating it, as it could carry workflow commands of its own
+          if ! [[ "$period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
+            echo "::error::period must look like YYYY-MM, such as 2026-11"
+            exit 1
+          fi
+          echo "period=$period" >> "$GITHUB_OUTPUT"
+          echo "This run generates $period."
 
       # The secrets are given only to the steps that use them, as in snapshots-tests.yml, not to the
       # dependency install, which runs third-party code (yarn packs the git dependencies from source).
@@ -127,7 +179,7 @@ jobs:
           # as .env.example); only the Gnosis one embeds a The Graph API key.
           SUBGRAPH_KLEROS_DISPLAY_MAINNET: https://api.studio.thegraph.com/query/61738/kleros-display-mainnet/version/latest
           SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
-          PERIOD: ${{ inputs.period }}
+          PERIOD: ${{ steps.period.outputs.period }}
           LASTAMOUNT: ${{ inputs.lastamount }}
           FORCE: ${{ inputs.force }}
         run: |
@@ -143,7 +195,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: steps.generate.outcome == 'success'
         with:
-          name: snapshots-${{ inputs.period }}
+          name: snapshots-${{ steps.period.outputs.period }}
           # .cache is a dotted path, which upload-artifact skips by default
           include-hidden-files: true
           path: snapshots/.cache/*snapshot-*.json
@@ -161,3 +213,78 @@ jobs:
           # a run that stopped before [1/4] shows how it ended instead
           if [ -z "$summary" ]; then summary=$(tail -n 30 snapshots/run.log); fi
           printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+      # The URLs the run pinned, for the Slack message: only what looks like one, from where cli.js lists
+      # them, so that nothing else from the log can reach Slack.
+      - name: Note the IPFS URLs
+        id: ipfs
+        if: always() && steps.generate.outcome == 'success'
+        run: |
+          urls=$(sed -n '/^IPFS URLs:/,/^Execution Steps/p' snapshots/run.log \
+            | { grep -oE 'https://cdn\.kleros\.link/ipfs/[A-Za-z0-9/._-]+' || true; } | tr '\n' ' ')
+          echo "urls=$urls" >> "$GITHUB_OUTPUT"
+
+  # Says in Slack how the run went, since nobody starts a scheduled run and so nobody is watching it.
+  # It is a job of its own so that it also speaks for a run whose job never got to its last step. It
+  # checks out and installs nothing, and its token can do nothing.
+  notify:
+    needs: snapshot
+    # always(): also after a failed or cancelled run. Never on a fork.
+    if: always() && github.repository == 'kleros/pnk-merkle-drop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The message is made of the run's outcome, its period, its link and the IPFS URLs, and of no line
+      # of its log: RPC and subgraph errors quote the keyed URL they failed on, and GitHub masks secrets
+      # in its own log, not in what curl sends. SLACK_WEBHOOK_URL is a Slack incoming webhook
+      # (https://hooks.slack.com/services/...), whose channel is chosen where it is created. A scheduled
+      # run without it fails here, so that it isn't a green run nobody heard of: GitHub then emails
+      # whoever last changed the schedule. A dispatched one only warns, as someone is looking at it.
+      #
+      # Running the workflow again is what the messages ask for, not re-running the run: a re-run uses
+      # the commit the run had, so it doesn't see a fix merged since.
+      - name: Tell Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RESULT: ${{ needs.snapshot.result }}
+          GENERATED: ${{ needs.snapshot.outputs.generated }}
+          PERIOD: ${{ needs.snapshot.outputs.period }}
+          IPFS_URLS: ${{ needs.snapshot.outputs.ipfs }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              echo "::error::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this scheduled run went (the snapshot job: $RESULT)"
+              exit 1
+            fi
+            echo "::warning::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this run went"
+            exit 0
+          fi
+          # no file name expansion of the URLs below
+          set -f
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          again="run the workflow again (Actions → Monthly Snapshot → Run workflow)"
+          period="${PERIOD:-an unresolved period}"
+          if [ "$RESULT" = "success" ]; then
+            urls=""
+            for url in $IPFS_URLS; do
+              printf -v line '\n• %s' "$url"
+              urls+=$line
+            done
+            printf -v text ':white_check_mark: *The PNK snapshots for %s are generated and pinned* (<%s|figures and files>)%s\n*Next:* cross-check the KIP-86 total against DeBank, have a second person run `verify-snapshot.js` on the IPFS files, seed the drops from the steps it prints, and open the kleros/court PR. See "After the run" in snapshots/README.md.' \
+              "$period" "$run_url" "$urls"
+          elif [ "$GENERATED" = "success" ]; then
+            printf -v text ':warning: *The PNK snapshots for %s are generated and pinned, but the run did not finish* (<%s|what stopped it>)\nTheir IPFS URLs are in its log. Running the workflow again makes the same files.' \
+              "$period" "$run_url"
+          elif [ "$RESULT" = "cancelled" ]; then
+            printf -v text ':warning: *The PNK snapshot run for %s was cancelled* (<%s|the run>)\nIt did not finish generating the snapshots. To generate them, %s.' \
+              "$period" "$run_url" "$again"
+          else
+            printf -v text ':x: *The PNK snapshot run for %s failed* (<%s|what stopped it>)\nIt did not finish generating the snapshots. Once that is fixed, %s: a second run makes the same files.' \
+              "$period" "$run_url" "$again"
+          fi
+          jq -n --arg text "$text" '{text: $text}' \
+            | curl -sS --fail-with-body --max-time 30 --retry 3 -X POST -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"

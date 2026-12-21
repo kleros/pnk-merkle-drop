@@ -87,7 +87,7 @@ const argv = yargs(hideBin(process.argv))
     description:
       "The period to generate, as YYYY-MM. Defaults to the calendar month before the run, " +
       "resolved when it starts. Pass it to regenerate an older period. The monthly workflow " +
-      "passes the one it was dispatched with.",
+      "passes the one it runs for.",
   })
   .option("lastamount", {
     description:
