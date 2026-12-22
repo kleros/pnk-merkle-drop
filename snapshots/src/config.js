@@ -6,7 +6,9 @@ import { BigNumber } from "ethers";
 // seeds it: the seeding page (src/signer) sends from it, and refuses to send from any other account.
 // When `owner` is a Safe, the run writes the seedings as transactions for its owners to sign instead
 // (see src/safe.js). The run stops if the contract has another owner.
-// The providers are built from `rpcEnvVar` by cli.js.
+// The providers are built from `rpcEnvVar` by cli.js. `publicRpc` is a public endpoint verify-snapshot.js reads the
+// chain through when that variable isn't set, so that checking a drop takes no API key; cli.js needs archive data,
+// and doesn't use it.
 export const CHAINS = [
   {
     chainId: 1,
@@ -18,6 +20,7 @@ export const CHAINS = [
     pnkDropRatio: BigNumber.from("900000000"),
     fromBlock: 7300000,
     rpcEnvVar: "ALCHEMY_ETH_MAINNET_RPC",
+    publicRpc: "https://ethereum-rpc.publicnode.com",
   },
   {
     chainId: 100,
@@ -29,6 +32,7 @@ export const CHAINS = [
     pnkDropRatio: BigNumber.from("100000000"),
     fromBlock: 16895601,
     rpcEnvVar: "ALCHEMY_GNOSIS_RPC",
+    publicRpc: "https://rpc.gnosischain.com",
   },
 ];
 

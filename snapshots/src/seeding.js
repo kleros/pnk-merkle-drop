@@ -242,15 +242,17 @@ function safeSeedings(seedings, period) {
 /**
  * The files the seedings are signed from: when a Safe seeds them, a Transaction Builder batch for each Safe
  * transaction, to write next to its snapshot file, once the Safe can pay for it. None when the owner's account
- * seeds them.
+ * seeds them. Each comes with its chain and the safeTxHash of its transaction at the Safe's next nonce.
  *
- * @returns {{ path: string, contents: string }[]}
+ * @returns {{ chainId: number, path: string, contents: string, safeTxHash: string }[]}
  */
 export function seedingFiles(seedings, { period } = {}) {
   if (!seededBySafe(seedings)) return [];
-  return safeSeedings(seedings, period).map(({ path, batch }) => ({
+  return safeSeedings(seedings, period).map(({ seeding, path, batch, hashes }) => ({
+    chainId: seeding.chainId,
     path,
     contents: `${JSON.stringify(batch, null, 2)}\n`,
+    safeTxHash: hashes.safeTxHash,
   }));
 }
 

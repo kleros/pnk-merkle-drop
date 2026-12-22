@@ -1,9 +1,13 @@
 import assert from "assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { describe, it } from "node:test";
 import { BigNumber, constants, utils } from "ethers";
 import { CHAINS } from "../src/config.js";
+import { transactionBuilderLink } from "../src/safe.js";
 import { executionSteps } from "../src/seeding.js";
-import { verifySnapshots } from "../src/verify.js";
+import { verifySnapshots, writingReport } from "../src/verify.js";
 import { FakeChain, Revert, fakeMerkleRedeem, fakeSafe, fakeToken } from "./support/fake-chain.js";
 import { buildSnapshot } from "./support/snapshot.js";
 
@@ -261,5 +265,111 @@ describe("verify-snapshot.js", () => {
     assert.ok(!askedAboutFunds(chains));
     assert.deepEqual(run.written, []);
     assert.ok(!run.logged.includes("Execution Steps:"));
+  });
+
+  describe("report", () => {
+    const passed = {
+      1: { chainId: 1, network: "Ethereum", symbol: "PNK", week: 69, amount: "2754101.425474972269659722" },
+      100: { chainId: 100, network: "Gnosis", symbol: "stPNK", week: 64, amount: "306011.269497219141073302" },
+    };
+    const bySafe = (chainId, changes = {}) => ({
+      ...passed[chainId],
+      period,
+      seeded: false,
+      seeder: "safe",
+      threshold: 3,
+      owners: 2,
+      nonce: drops[chainId].nonce,
+      builder: transactionBuilderLink(chainId === 1 ? "eth" : "gno", SAFE),
+      warnings: 0,
+      problem: null,
+      missing: null,
+      ...changes,
+    });
+    const hashOf = (run, name) =>
+      run.logged
+        .slice(run.logged.findIndex((line) => line.includes(`on ${name}, as the Safe`)))
+        .find((line) => line.startsWith("           safeTxHash:"))
+        .split(" ")
+        .pop();
+
+    it("has each drop, and the hash printed for each Safe's seeding", async () => {
+      const run = verify(chainsWith({ guard: { 1: SAFE } }));
+      assert.deepEqual(await run.done, {
+        status: "passed",
+        chains: [
+          bySafe(1, { warnings: 1, safeTxHash: hashOf(run, "Ethereum") }),
+          bySafe(100, { safeTxHash: hashOf(run, "Gnosis") }),
+        ],
+      });
+    });
+
+    it("has nothing of a Safe when an account seeds, and says which weeks are seeded", async () => {
+      const { status, chains } = await verify(chainsWith({ safe: false, seeded: [1] })).done;
+      assert.equal(status, "passed");
+      assert.deepEqual(chains, [
+        { ...passed[1], period, seeded: true, seeder: "account" },
+        { ...passed[100], period, seeded: false, seeder: "account" },
+      ]);
+    });
+
+    const reportOf = (options) =>
+      verify(chainsWith(options)).done.then(
+        () => assert.fail("it should have stopped"),
+        (error) => error.report
+      );
+
+    it("tells a Safe that only lacks funds, with how much, and gives no hash to sign", async () => {
+      assert.deepEqual(await reportOf({ balance: { 100: drops[100].amount.sub(5) } }), {
+        status: "unfunded",
+        chains: [bySafe(1), bySafe(100, { problem: "funds", missing: "0.000000000000000005" })],
+      });
+    });
+
+    it("is of a blocked seeding as soon as one would fail for anything else, funds missing or not", async () => {
+      const refusing = () => {
+        throw new Revert();
+      };
+      const report = await reportOf({ balance: { 1: 0 }, token: { 100: { transferFrom: refusing } } });
+      assert.equal(report.status, "blocked");
+      assert.deepEqual(
+        report.chains.map(({ problem }) => problem),
+        ["funds", "reverts"]
+      );
+    });
+
+    it("is written whether a Safe can seed or not, but never for files that don't pass, a stale one included", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "report-"));
+      const path = join(dir, "report.json");
+      const written = () => JSON.parse(readFileSync(path, "utf8"));
+      try {
+        const passing = await writingReport(path, () => verify(chainsWith()).done);
+        assert.equal(passing.status, "passed");
+        assert.deepEqual(written(), passing);
+        const unfunded = () => verify(chainsWith({ balance: { 1: 0 } })).done;
+        await assert.rejects(writingReport(path, unfunded), /a Safe can't seed yet/);
+        assert.equal(written().status, "unfunded");
+        // without a path, the outcome is the same and nothing is written
+        writeFileSync(path, "stale");
+        await assert.rejects(writingReport(undefined, unfunded), /a Safe can't seed yet/);
+        assert.equal(readFileSync(path, "utf8"), "stale");
+        await assert.rejects(
+          writingReport(path, async () => {
+            throw new Error("wrong file");
+          }),
+          /wrong file/
+        );
+        assert.throws(written, /ENOENT/);
+      } finally {
+        rmSync(dir, { recursive: true });
+      }
+    });
+
+    it("isn't given for files that don't pass", async () => {
+      const chains = chainsWith();
+      chains.chains[1].owner = CHAINS[1].owner;
+      const failed = verify(chains).done;
+      await assert.rejects(failed, (error) => error.name === "InvariantError" && error.report === undefined);
+    });
   });
 });

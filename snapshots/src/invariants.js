@@ -623,8 +623,8 @@ export async function safeSeedingReadiness({ provider, chainId, token, merkleRed
  * @param {Object} options.chain The chain, of CHAINS, whose `owner` seeds the week.
  * @param {Object} options.seeder What assertSeeder found the owner to be.
  * @param {"seeded" | "unseeded"} options.status What assertSeedingWeek found the week to be.
- * @returns {Promise<null | { problem: string | null, kind: string | null, line: string }>} What safeSeedingReadiness
- *   found, with the line, or null when no Safe pays for the seeding.
+ * @returns {Promise<null | { balance: BigNumber, problem: string | null, kind: string | null, line: string }>} What
+ *   safeSeedingReadiness found, with the line, or null when no Safe pays for the seeding.
  */
 export async function safeReadinessReport({ provider, chain, seeder, status, week, root, amount }) {
   if (seeder.kind !== "safe" || status === "seeded") return null;
@@ -642,10 +642,11 @@ export async function safeReadinessReport({ provider, chain, seeder, status, wee
   if (problem) {
     // funding the Safe doesn't fix a seeding that reverts for another reason
     const advice = kind === "funds" ? "" : "find out why, as ";
-    return { problem, kind, line: `  ⚠ ${problem}: ${advice}verify-snapshot.js stops until that is fixed` };
+    return { balance, problem, kind, line: `  ⚠ ${problem}: ${advice}verify-snapshot.js stops until that is fixed` };
   }
   const { token: symbol } = networkOf(chainId);
   return {
+    balance,
     problem,
     kind,
     line:

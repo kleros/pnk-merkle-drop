@@ -641,6 +641,7 @@ describe("a Safe's seeding", () => {
 
   it("prints a ✓ with what the Safe holds, whatever it holds beyond the drop", async () => {
     assert.deepEqual(await report(chainWith()), {
+      balance: amount,
       problem: null,
       kind: null,
       line:

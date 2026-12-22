@@ -202,6 +202,7 @@ describe("seeding from a Safe", () => {
       const transaction = safeTransaction(calls);
       const hashes = safeTxHashes({ chainId, safe: SAFE, nonce: seeder.nonce, ...transaction });
       assert.deepEqual(hashes, expected[chainId]);
+      assert.deepEqual([file.chainId, file.safeTxHash], [chainId, hashes.safeTxHash]);
       assert.ok(lines.includes(`           data:         ${transaction.data}`));
       assert.ok(lines.includes(`           safeTxHash:   ${hashes.safeTxHash}`));
       assert.ok(lines.includes(`           domain hash:  ${hashes.domainHash}`));

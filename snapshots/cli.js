@@ -8,7 +8,6 @@ import utc from "dayjs/plugin/utc.js";
 import { createSnapshotCreator } from "./src/create-snapshot-from-block-limits.js";
 import fs from "fs";
 import { inspect } from "util";
-import { fileToIpfs } from "./src/fileToIpfs.js";
 import { getCoopV4Pnk } from "./src/helpers/uniswap-v4-positions.js";
 import { getCoopV3Pnk } from "./src/helpers/uniswap-v3-positions.js";
 import { getCoopV2PairPnk } from "./src/helpers/amm-v2-pair-positions.js";
@@ -20,7 +19,6 @@ import { getCoopWalletBalances } from "./src/helpers/wallet-balances.js";
 import { displayPnk } from "./src/helpers/display.js";
 import { createBlockFetchers } from "./src/helpers/blocks.js";
 import {
-  IPFS_GATEWAY,
   SNAPSHOTS_INDEX_URL,
   fetchSnapshotsIndex,
   getPublishedDrops,
@@ -51,6 +49,8 @@ import {
   safeWarnings,
   safeReadinessReport,
 } from "./src/invariants.js";
+import { fileToIpfs } from "./src/fileToIpfs.js";
+import { publishSnapshots } from "./src/publish.js";
 import { executionSteps, seedingFiles } from "./src/seeding.js";
 import { periodDates } from "./src/period.js";
 import { runSelfTest } from "./src/self-test.js";
@@ -700,15 +700,8 @@ const main = async () => {
   const steps = executionSteps(seedings, { period: currentPeriod });
   const seedingFilesToWrite = seedingFiles(seedings, { period: currentPeriod });
 
-  // paste these into kleros/court
-  console.log("\nIPFS URLs:");
-  for (const sinfo of snapshotInfos) {
-    const path = `.cache/${sinfo.filename}`;
-    // the exact JSON the checks above ran on
-    fs.writeFileSync(path, sinfo.json);
-    const ipfsPath = await fileToIpfs(path);
-    console.log(`  ${IPFS_GATEWAY}/${ipfsPath}`);
-  }
+  // the exact JSON the checks above ran on; what follows the gateway in each URL goes into kleros/court
+  await publishSnapshots(snapshotInfos, { upload: fileToIpfs });
 
   for (const { path, contents } of seedingFilesToWrite) fs.writeFileSync(path, contents);
   console.log("");

@@ -1,5 +1,5 @@
-import { BigNumber } from "ethers";
-import { readFileSync, writeFileSync } from "fs";
+import { BigNumber, utils } from "ethers";
+import { readFileSync, rmSync, writeFileSync } from "fs";
 import { basename } from "path";
 import { CHAINS, KIP_86_EXCLUDED_ADDRESSES } from "./config.js";
 import { snapshotFilename } from "./helpers/published-snapshots.js";
@@ -13,7 +13,8 @@ import {
   safeWarnings,
   safeReadinessReport,
 } from "./invariants.js";
-import { executionSteps, seedingFiles } from "./seeding.js";
+import { transactionBuilderLink } from "./safe.js";
+import { executionSteps, networkOf, seedingFiles } from "./seeding.js";
 
 // The week a chain's snapshot of `period` is seeded as: its position in the index, or the next one.
 function weekOf(index, chainId, period) {
@@ -29,9 +30,65 @@ function weekOf(index, chainId, period) {
 }
 
 /**
+ * What verify-snapshot.js reports of a chain's checked file, for the workflow's Slack message (see
+ * src/slack-message.js): values only, amounts as decimal strings, and nothing an RPC answered with in words, as the
+ * message leaves GitHub.
+ */
+function reportOf({ chain, period, week, status, snapshot, seeder, readiness, warnings }) {
+  const { name, token, shortName } = networkOf(chain.chainId);
+  const amount = BigNumber.from(snapshot.droppedAmount);
+  const report = {
+    chainId: chain.chainId,
+    network: name,
+    symbol: token,
+    period,
+    week,
+    amount: utils.formatEther(amount),
+    seeded: status === "seeded",
+    seeder: seeder.kind,
+  };
+  if (seeder.kind !== "safe") return report;
+  return {
+    ...report,
+    threshold: seeder.threshold,
+    owners: seeder.owners.length,
+    nonce: seeder.nonce,
+    builder: transactionBuilderLink(shortName, chain.owner),
+    warnings: warnings.length,
+    // what keeps the Safe from paying: "funds", with what it is short of, or another kind of safeSeedingReadiness's
+    problem: readiness?.kind ?? null,
+    missing: readiness?.kind === "funds" ? utils.formatEther(amount.sub(readiness.balance)) : null,
+  };
+}
+
+/**
+ * Runs `verify`, a verifySnapshots call, and writes the report it gives to `path` as JSON, if there is a path: also
+ * the one that comes with the error of a Safe that can't seed yet, but none when the files didn't pass, not even one
+ * left there from before.
+ */
+export async function writingReport(path, verify) {
+  if (!path) return verify();
+  rmSync(path, { force: true });
+  const write = (report) => writeFileSync(path, `${JSON.stringify(report)}\n`);
+  try {
+    const report = await verify();
+    write(report);
+    return report;
+  } catch (error) {
+    if (error.report) write(error.report);
+    throw error;
+  }
+}
+
+/**
  * What verify-snapshot.js does with the snapshot files it is given (see there), as a function the suite can run
  * against fake chains. It throws on any failure, and once everything has passed, prints the steps with `log` and
  * writes a Safe's batch files with `write`.
+ *
+ * It returns a report of what it found, `{ status, chains }`, with each file's chain as reportOf gives it. Its status
+ * is "passed", and each seeding a Safe signs has its `safeTxHash`, unless the files passed but a Safe can't seed yet:
+ * the error thrown then has the report, of status "unfunded" when funding the Safe is all that is missing, or
+ * "blocked". Any other error has none: the files didn't pass, or couldn't be checked.
  *
  * @param {Object} options
  * @param {string[]} options.files The snapshot files, named as they are published.
@@ -41,6 +98,7 @@ function weekOf(index, chainId, period) {
  * @param {(file: string) => string} [options.read] Reads a snapshot file: readFileSync by default.
  * @param {(path: string, contents: string) => void} [options.write] Writes a batch file: writeFileSync by default.
  * @param {(line: string) => void} [options.log] Prints a line: console.log by default.
+ * @returns {Promise<{ status: string, chains: Object[] }>}
  */
 export async function verifySnapshots({
   files,
@@ -117,7 +175,8 @@ export async function verifySnapshots({
           ? `a Safe whose ${seeder.threshold} of ${seeder.owners.length} owners sign, at its nonce ${seeder.nonce}`
           : "an account")
     );
-    for (const warning of safeWarnings({ chainId: chain.chainId, owner: chain.owner, seeder })) log(warning);
+    const warnings = safeWarnings({ chainId: chain.chainId, owner: chain.owner, seeder });
+    for (const warning of warnings) log(warning);
     const readiness = await safeReadinessReport({
       provider,
       chain,
@@ -129,7 +188,7 @@ export async function verifySnapshots({
     });
     if (readiness?.problem) unready.push(readiness);
     else if (readiness) log(readiness.line);
-    verified.push({ chain, period, snapshot, week, root, status, file, seeder });
+    verified.push({ chain, period, snapshot, week, root, status, file, seeder, readiness, warnings });
   }
 
   // Both chains' files of one period have to split a single reward, of which each holds its share.
@@ -183,9 +242,11 @@ export async function verifySnapshots({
     lines.push(
       "Then run verify-snapshot.js again. A chain's file can be verified alone, so one chain needn't wait for the other."
     );
-    throw new Error(lines.join("\n"));
+    const status = unready.every(({ kind }) => kind === "funds") ? "unfunded" : "blocked";
+    throw Object.assign(new Error(lines.join("\n")), { report: { status, chains: verified.map(reportOf) } });
   }
 
+  const report = { status: "passed", chains: verified.map(reportOf) };
   // Only once every check above has passed: the steps, with what to sign, for each period with a week to seed.
   for (const period of new Set(verified.map(({ period }) => period))) {
     const seedings = verified
@@ -202,8 +263,12 @@ export async function verifySnapshots({
     if (seedings.every(({ status }) => status === "seeded")) continue;
     const steps = executionSteps(seedings, { period });
     // a Safe's batch files, next to the snapshot files they seed
-    for (const { path, contents } of seedingFiles(seedings, { period })) write(path, contents);
+    for (const { chainId, path, contents, safeTxHash } of seedingFiles(seedings, { period })) {
+      write(path, contents);
+      report.chains.find((entry) => entry.chainId === chainId && entry.period === period).safeTxHash = safeTxHash;
+    }
     log(`\nAll checks passed. ${period}:`);
     for (const line of steps) log(line);
   }
+  return report;
 }

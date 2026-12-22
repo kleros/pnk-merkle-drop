@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /*
- * Checks snapshot files again right before seeding, by anyone, from the files themselves:
+ * Checks a period's snapshots again right before seeding, by anyone, from the files themselves. It is given the
+ * IPFS URLs they were published at, which it downloads to .cache/, or files:
  *
+ *   node verify-snapshot.js https://cdn.kleros.link/ipfs/<cid>/snapshot-2026-09.json https://cdn.kleros.link/ipfs/<cid>/xdai-snapshot-2026-09.json
  *   node verify-snapshot.js .cache/snapshot-2026-09.json .cache/xdai-snapshot-2026-09.json
  *
  * For each file: the merkle tree and the amounts (see assertSnapshotIntegrity), that it covers its whole
@@ -21,24 +23,42 @@
  * It doesn't repeat the run's reward, supply or KIP-86 checks, and it takes the stakes and the adjusted
  * supply from the files, so a file that is wrong but consistent with itself passes, whether its inputs
  * were wrong or it was forged. What it does bound is the loss: claims can't add up to more than the amount
- * the device will show. Needs the RPC URLs in .env. Exits non-zero on any failure. The checks are run by
- * verifySnapshots in src/verify.js.
+ * the device will show. It needs no key: a chain whose RPC URL isn't in .env is read through
+ * a public one. Exits non-zero on any failure. The checks are run by verifySnapshots in src/verify.js.
+ *
+ * With --report=<path>, it also writes what it found as JSON, for the monthly workflow's Slack message: always when
+ * the files passed, a Safe that can't seed yet included (`status` says which), and never when they didn't.
  */
 import dotenv from "dotenv";
 import { getDefaultProvider } from "ethers";
+import { downloadSnapshot, isUrl } from "./src/helpers/download-snapshot.js";
 import { fetchSnapshotsIndex } from "./src/helpers/published-snapshots.js";
 import { redact } from "./src/helpers/redact.js";
-import { verifySnapshots } from "./src/verify.js";
+import { verifySnapshots, writingReport } from "./src/verify.js";
 
 dotenv.config();
 
+const REPORT = "--report=";
+
 const main = async () => {
-  const files = process.argv.slice(2);
-  if (files.length === 0) throw new Error("Usage: node verify-snapshot.js <snapshot file>...");
-  await verifySnapshots({
-    files,
-    index: await fetchSnapshotsIndex(),
-    providerFor: (chain) => getDefaultProvider(process.env[chain.rpcEnvVar]),
+  const args = process.argv.slice(2);
+  const reportPath = args.find((arg) => arg.startsWith(REPORT))?.slice(REPORT.length);
+  const snapshots = args.filter((arg) => !arg.startsWith(REPORT));
+  if (snapshots.length === 0 || snapshots.some((arg) => arg.startsWith("-"))) {
+    throw new Error("Usage: node verify-snapshot.js [--report=<path>] <snapshot URL or file>...");
+  }
+  await writingReport(reportPath, async () => {
+    const files = [];
+    for (const snapshot of snapshots) files.push(isUrl(snapshot) ? await downloadSnapshot(snapshot) : snapshot);
+    return verifySnapshots({
+      files,
+      index: await fetchSnapshotsIndex(),
+      providerFor: ({ chainId, rpcEnvVar, publicRpc }) => {
+        const url = process.env[rpcEnvVar];
+        if (!url) console.log(`Reading chain ${chainId} through ${publicRpc}, as ${rpcEnvVar} isn't set`);
+        return getDefaultProvider(url || publicRpc);
+      },
+    });
   });
 };
 

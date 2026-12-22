@@ -7,9 +7,10 @@ run-name: Monthly Snapshot ${{ inputs.period || '(the month before)' }}
 # from someone's machine. It runs by itself on the 1st of each month, for the month
 # that just closed, and can be dispatched by hand: when the schedule didn't fire, for
 # another period, or with the escape hatches. The run's summary has the KIP-86
-# figures, the reward and the IPFS URLs, and a second job says in Slack how the run
-# went; verifying, seeding and the kleros/court PR stay manual (see "After the run"
-# in snapshots/README.md).
+# figures, the reward and the IPFS URLs. A second job then checks the published files
+# with verify-snapshot.js, and a third says in Slack how it went and what to do next.
+# A signer's own check, seeding and the kleros/court PR stay manual (see "After the
+# run" in snapshots/README.md).
 
 on:
   schedule:
@@ -190,8 +191,7 @@ jobs:
 
       # The snapshots the run pinned, and nothing else. cli.js only succeeds once it has written them, so
       # finding none fails the run. It also writes a Safe's batch files once the Safe can pay, which are left
-      # out: the owners import the ones verify-snapshot.js writes on a second machine (see "Seeding from a
-      # Safe" in snapshots/README.md).
+      # out: the verify job uploads the ones it writes from the published files.
       - uses: actions/upload-artifact@v7
         if: steps.generate.outcome == 'success'
         with:
@@ -224,67 +224,156 @@ jobs:
             | { grep -oE 'https://cdn\.kleros\.link/ipfs/[A-Za-z0-9/._-]+' || true; } | tr '\n' ' ')
           echo "urls=$urls" >> "$GITHUB_OUTPUT"
 
-  # Says in Slack how the run went, since nobody starts a scheduled run and so nobody is watching it.
-  # It is a job of its own so that it also speaks for a run whose job never got to its last step. It
-  # checks out and installs nothing, and its token can do nothing.
-  notify:
+  # Checks what the first job published, the way a signer does: verify-snapshot.js, on the files downloaded from
+  # IPFS. It catches a wrong or broken upload before anyone is asked to sign. It can't vouch for GitHub itself, whose
+  # runner it shares with what it checks, so a signer still runs the same command on their own machine (see
+  # "Verifying snapshots before seeding" in snapshots/README.md). It is a job of its own so that it never holds
+  # FILEBASE_TOKEN, and so that it can be re-run alone, once a Safe has been funded for instance: a re-run job gets
+  # the snapshot job's outputs again, and the Slack job runs again after it.
+  verify:
+    # runs only once the snapshot job has succeeded, so never on a fork
     needs: snapshot
-    # always(): also after a failed or cancelled run. Never on a fork.
-    if: always() && github.repository == 'kleros/pnk-merkle-drop'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions: {}
+    timeout-minutes: 45
+    outputs:
+      report: ${{ steps.verify.outputs.report }}
+      ethereum-batch: ${{ steps.ethereum-batch.outputs.artifact-url }}
+      gnosis-batch: ${{ steps.gnosis-batch.outputs.artifact-url }}
     defaults:
       run:
         shell: bash
     steps:
-      # The message is made of the run's outcome, its period, its link and the IPFS URLs, and of no line
-      # of its log: RPC and subgraph errors quote the keyed URL they failed on, and GitHub masks secrets
-      # in its own log, not in what curl sends. SLACK_WEBHOOK_URL is a Slack incoming webhook
-      # (https://hooks.slack.com/services/...), whose channel is chosen where it is created. A scheduled
-      # run without it fails here, so that it isn't a green run nobody heard of: GitHub then emails
-      # whoever last changed the schedule. A dispatched one only warns, as someone is looking at it.
+      # installed as in the snapshot job, without the merkle-tree build, which verify-snapshot.js doesn't use
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_SCRIPTS: "false"
+        run: yarn install --immutable
+
+      - name: Get the files the run generated
+        uses: actions/download-artifact@v8
+        with:
+          name: snapshots-${{ needs.snapshot.outputs.period }}
+          path: generated
+
+      # The report is what Slack is told, so it only becomes an output once the published files are also, byte for
+      # byte, the generated ones: that is what ties what is signed to the run, and what notices a missing URL. A
+      # Safe short of funds isn't a wrong snapshot: the job stays green, with a warning, and the message asks for
+      # the funds. A seeding that would fail for another reason fails the job, with a report that says so.
+      - name: Verify the published files
+        id: verify
+        working-directory: snapshots
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          IPFS_URLS: ${{ needs.snapshot.outputs.ipfs }}
+        run: |
+          read -ra urls <<< "$IPFS_URLS"
+          code=0
+          node verify-snapshot.js --report=report.json "${urls[@]}" 2>&1 | tee verify.log || code=$?
+          # the checks, without the steps to sign, which are followed from a signer's own output
+          printf '```\n%s\n```\n' "$(sed '/^Execution Steps/,$d' verify.log)" >> "$GITHUB_STEP_SUMMARY"
+          for generated in ../generated/*.json; do
+            if ! cmp "$generated" ".cache/${generated##*/}"; then
+              echo "::error::The published ${generated##*/} isn't the file the run generated, or wasn't downloaded"
+              exit 1
+            fi
+          done
+          if [ ! -f report.json ]; then exit 1; fi
+          echo "report=$(cat report.json)" >> "$GITHUB_OUTPUT"
+          if grep -q '"status":"unfunded"' report.json; then
+            echo "::warning::The snapshots are verified, but a Safe can't pay for its seeding yet: fund it, then re-run this job"
+            exit 0
+          fi
+          exit "$code"
+
+      # A Safe's Transaction Builder batch files, once a Safe owns the MerkleRedeems and can pay: nothing else, and not
+      # zipped, so that a signer can drag them in as saved. There are none before that. They are public like the
+      # rest of the run, and hold no secret and no signature. A failed upload doesn't fail the job: a signer's
+      # own check writes the same files. `name` is the file's, which the action gives it anyway, for `overwrite`, which
+      # a re-run needs, to find it.
+      - name: Keep Ethereum's batch file
+        id: ethereum-batch
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: safe-ethereum-${{ needs.snapshot.outputs.period }}.json
+          path: snapshots/.cache/safe-ethereum-${{ needs.snapshot.outputs.period }}.json
+          archive: false
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Keep Gnosis's batch file
+        id: gnosis-batch
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: safe-gnosis-${{ needs.snapshot.outputs.period }}.json
+          path: snapshots/.cache/safe-gnosis-${{ needs.snapshot.outputs.period }}.json
+          archive: false
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # Says in Slack how the run went, since nobody starts a scheduled run and so nobody is watching it. It is a job
+  # of its own so that it also speaks for a run whose jobs never got to their last step. It installs nothing: what
+  # builds the message has no dependencies.
+  notify:
+    needs: [snapshot, verify]
+    # always(): also after a failed or cancelled run. Never on a fork.
+    if: always() && github.repository == 'kleros/pnk-merkle-drop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The message is made of the jobs' outcomes, links and verify-snapshot.js's report, and of no line of a log: RPC
+      # and subgraph errors quote the keyed URL they failed on, and GitHub masks secrets in its own log, not in what
+      # curl sends. SLACK_WEBHOOK_URL is a Slack incoming webhook (https://hooks.slack.com/services/...), whose channel
+      # is chosen where it is created. A scheduled run without it fails here, so that it isn't a green run nobody heard
+      # of: GitHub then emails whoever last changed the schedule. A dispatched one only warns, as someone is looking
+      # at it.
       #
-      # Running the workflow again is what the messages ask for, not re-running the run: a re-run uses
-      # the commit the run had, so it doesn't see a fix merged since.
+      # After a failure, the message asks to run the workflow again, not to re-run the run: a re-run uses the
+      # commit the run had, so it doesn't see a fix merged since. Funding a Safe changes no code, so there it asks
+      # to re-run the verify job.
       - name: Tell Slack
+        working-directory: snapshots
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          RESULT: ${{ needs.snapshot.result }}
+          SNAPSHOT_RESULT: ${{ needs.snapshot.result }}
           GENERATED: ${{ needs.snapshot.outputs.generated }}
           PERIOD: ${{ needs.snapshot.outputs.period }}
           IPFS_URLS: ${{ needs.snapshot.outputs.ipfs }}
+          REPORT: ${{ needs.verify.outputs.report }}
+          ETHEREUM_BATCH_URL: ${{ needs.verify.outputs.ethereum-batch }}
+          GNOSIS_BATCH_URL: ${{ needs.verify.outputs.gnosis-batch }}
         run: |
           if [ -z "$SLACK_WEBHOOK_URL" ]; then
             if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-              echo "::error::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this scheduled run went (the snapshot job: $RESULT)"
+              echo "::error::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this scheduled run went (the snapshot job: $SNAPSHOT_RESULT)"
               exit 1
             fi
             echo "::warning::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this run went"
             exit 0
           fi
-          # no file name expansion of the URLs below
-          set -f
-          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          again="run the workflow again (Actions → Monthly Snapshot → Run workflow)"
-          period="${PERIOD:-an unresolved period}"
-          if [ "$RESULT" = "success" ]; then
-            urls=""
-            for url in $IPFS_URLS; do
-              printf -v line '\n• %s' "$url"
-              urls+=$line
-            done
-            printf -v text ':white_check_mark: *The PNK snapshots for %s are generated and pinned* (<%s|figures and files>)%s\n*Next:* cross-check the KIP-86 total against DeBank, have a second person run `verify-snapshot.js` on the IPFS files, seed the drops from the steps it prints, and open the kleros/court PR. See "After the run" in snapshots/README.md.' \
-              "$period" "$run_url" "$urls"
-          elif [ "$GENERATED" = "success" ]; then
-            printf -v text ':warning: *The PNK snapshots for %s are generated and pinned, but the run did not finish* (<%s|what stopped it>)\nTheir IPFS URLs are in its log. Running the workflow again makes the same files.' \
-              "$period" "$run_url"
-          elif [ "$RESULT" = "cancelled" ]; then
-            printf -v text ':warning: *The PNK snapshot run for %s was cancelled* (<%s|the run>)\nIt did not finish generating the snapshots. To generate them, %s.' \
-              "$period" "$run_url" "$again"
-          else
-            printf -v text ':x: *The PNK snapshot run for %s failed* (<%s|what stopped it>)\nIt did not finish generating the snapshots. Once that is fixed, %s: a second run makes the same files.' \
-              "$period" "$run_url" "$again"
-          fi
-          jq -n --arg text "$text" '{text: $text}' \
+          node slack-message.js \
             | curl -sS --fail-with-body --max-time 30 --retry 3 -X POST -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"
