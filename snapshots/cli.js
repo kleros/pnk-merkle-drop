@@ -8,7 +8,6 @@ import utc from "dayjs/plugin/utc.js";
 import { createSnapshotCreator } from "./src/create-snapshot-from-block-limits.js";
 import fs from "fs";
 import { inspect } from "util";
-import { fileToIpfs } from "./src/fileToIpfs.js";
 import { getCoopV4Pnk } from "./src/helpers/uniswap-v4-positions.js";
 import { getCoopV3Pnk } from "./src/helpers/uniswap-v3-positions.js";
 import { getCoopV2PairPnk } from "./src/helpers/amm-v2-pair-positions.js";
@@ -20,7 +19,6 @@ import { getCoopWalletBalances } from "./src/helpers/wallet-balances.js";
 import { displayPnk } from "./src/helpers/display.js";
 import { createBlockFetchers } from "./src/helpers/blocks.js";
 import {
-  IPFS_GATEWAY,
   SNAPSHOTS_INDEX_URL,
   fetchSnapshotsIndex,
   getPublishedDrops,
@@ -44,11 +42,17 @@ import {
   assertDropSplit,
   assertPinnedBlock,
   assertReward,
+  assertSeeder,
   assertSeedingWeek,
   assertSnapshotIntegrity,
   assertStakesAsPublished,
+  safeWarnings,
+  safeReadinessReport,
 } from "./src/invariants.js";
-import { executionSteps } from "./src/seeding.js";
+import { fileToIpfs } from "./src/fileToIpfs.js";
+import { publishSnapshots } from "./src/publish.js";
+import { executionSteps, seedingFiles } from "./src/seeding.js";
+import { periodDates } from "./src/period.js";
 import { runSelfTest } from "./src/self-test.js";
 
 dotenv.config();
@@ -77,8 +81,14 @@ const chains = CHAINS.map((chain) => ({ ...chain, provider: getDefaultProvider(p
 const argv = yargs(hideBin(process.argv))
   .strict(true)
   .locale("en")
-  .usage(`Usage: $0 [--lastamount={n}] [--force]`)
+  .usage(`Usage: $0 [--period={YYYY-MM}] [--lastamount={n}] [--force]`)
   .epilogue("The RPC URLs and the Filebase token are read from the .env file. Check .env.example.")
+  .option("period", {
+    description:
+      "The period to generate, as YYYY-MM. Defaults to the calendar month before the run, " +
+      "resolved when it starts. Pass it to regenerate an older period. The monthly workflow " +
+      "passes the one it runs for.",
+  })
   .option("lastamount", {
     description:
       "The amount of tokens, in wei, that were distributed in the last period. " +
@@ -93,15 +103,18 @@ const argv = yargs(hideBin(process.argv))
   })
   // without it, a bare `--lastamount` reads as an empty override instead of failing
   .nargs("lastamount", 1)
-  .string("lastamount").argv;
+  .string("lastamount")
+  .nargs("period", 1)
+  .string("period").argv;
 
 /**
  * A run only decides *when* it happens — everything else is derived from the calendar, so running
  * twice in the same month silently regenerates a period that has already been published and seeded
  * on-chain. Every chain read is pinned to the period's last block, and a run aborts rather than
- * use a subgraph that hasn't indexed past the period, so the amounts come out the same — but the
- * drop still ends up seeded twice. Once the first run's snapshots reach the index, that mistake
- * becomes detectable, so refuse it unless --force says otherwise.
+ * use a subgraph that hasn't indexed past the period, so the files come out the same, for the same
+ * week, which can't be seeded twice; the run would publish the period again. Once the first run's
+ * snapshots reach the index, that mistake becomes detectable, so refuse it unless --force says
+ * otherwise.
  *
  * @param {Object} index The published snapshots index.
  * @param {string} currentPeriod The period this run would generate, as `YYYY-MM`.
@@ -175,38 +188,9 @@ const getLastAmount = async ({ previousPeriod, currentPeriod }) => {
   return { lastamount, drops };
 };
 
-const getDatesAndPeriod = () => {
-  const currentDate = new Date(); // Current date in local time zone
-  const currentMonth = currentDate.getUTCMonth(); // Get current month in UTC
-  const currentYear = currentDate.getUTCFullYear(); // Get current year in UTC
-
-  // Calculate the start date as the first day of the previous month in UTC
-  const startDate = new Date(Date.UTC(currentYear, currentMonth - 1, 1));
-
-  // Calculate the end date as the first day of the current month in UTC
-  const endDate = new Date(Date.UTC(currentYear, currentMonth, 1));
-
-  const previousDate = new Date(Date.UTC(currentYear, currentMonth - 2, 1));
-
-  // Calculate the periods based on the start date
-  const baseYear = 2025;
-  const baseMonth = 8; // September is 8 in Date.UTC
-  const monthDiff = (currentYear - baseYear) * 12 + currentMonth - baseMonth - 1;
-
-  // target starts at 33 % for September 2025 and increases by 0.2 % each period, max 50 %
-  const targetPercentage = Math.min(33 + 0.2 * monthDiff, 50); // % as float
-  const target = BigNumber.from(Math.floor(targetPercentage * 1e7)); // scale to 1 e-7 units
-  // mainnetPeriod starts at 55 for September 2025 and also increases by 1 each period
-  // gnosisPeriod starts at 50 for September 2025 and increases by 1 each period
-  // only used for _week argument in merkledrop.seedAllocations()
-  const periods = { 1: 55 + monthDiff, 100: 50 + monthDiff };
-
-  return { startDate, endDate, previousDate, target, periods };
-};
-
 const main = async () => {
   // get the utc dates of the period.
-  const { startDate, endDate, previousDate, target, periods } = getDatesAndPeriod();
+  const { startDate, endDate, previousDate, target, periods } = periodDates(argv.period);
 
   console.log("\n═══════════════════════════════════════════════════════════════");
   console.log(`  CALCULATING REWARDS: ${startDate.toISOString().slice(0, 7)} → ${endDate.toISOString().slice(0, 7)}`);
@@ -655,40 +639,80 @@ const main = async () => {
       snapshot,
     });
     console.log(`  ✓ Chain ${chain.chainId}: the deployed MerkleRedeem accepts every claim as week ${week}`);
-  }
-
-  // paste these into kleros/court
-  console.log("\nIPFS URLs:");
-  for (const sinfo of snapshotInfos) {
-    const path = `.cache/${sinfo.filename}`;
-    // the exact JSON the checks above ran on
-    fs.writeFileSync(path, sinfo.json);
-    const ipfsPath = await fileToIpfs(path);
-    console.log(`  ${IPFS_GATEWAY}/${ipfsPath}`);
+    sinfo.seeder = await assertSeeder({
+      provider: chain.provider,
+      chainId: chain.chainId,
+      merkleRedeem: chain.merkleRedeem,
+      owner: chain.owner,
+    });
+    const { kind, threshold, owners } = sinfo.seeder;
+    console.log(
+      `  ✓ Chain ${chain.chainId}: the MerkleRedeem's owner is ${chain.owner}, as in config.js, ` +
+        (kind === "safe" ? `a Safe whose ${threshold} of ${owners.length} owners sign the seeding` : "an account")
+    );
+    for (const warning of safeWarnings({ chainId: chain.chainId, owner: chain.owner, seeder: sinfo.seeder })) {
+      console.log(warning);
+    }
+    // Whether a Safe can pay for the seeding yet, which verify-snapshot.js requires before it writes anything to sign.
+    // What is missing doesn't stop the run: it tells the operator what to fix first. Nor does a check that keeps
+    // failing, as verify-snapshot.js checks again. Until the Safe can pay, the steps leave out its batch file and hashes.
+    let readiness;
+    try {
+      readiness = await safeReadinessReport({
+        provider: chain.provider,
+        chain,
+        seeder: sinfo.seeder,
+        status,
+        week,
+        root,
+        amount: BigNumber.from(snapshot.droppedAmount),
+      });
+    } catch (error) {
+      // without the API key that ethers puts in a failing request's URL
+      const reason = redact(error.reason ?? error.message);
+      const problem = `Chain ${chain.chainId}: couldn't check that the Safe can pay for the seeding (${reason})`;
+      readiness = { problem, line: `  ⚠ ${problem}: verify-snapshot.js checks it before anything is signed` };
+    }
+    if (readiness) console.log(readiness.line);
+    sinfo.unready = readiness?.problem;
   }
 
   /*
    * The steps that make the drop claimable, with the seeding transactions signed by hand on a hardware
    * wallet (see "Signing" in the README): each seeding's link opens the page `node sign.js` serves on this
-   * machine, which checks it through the browser wallet and hands it to the wallet. Hold the device against
-   * the steps verify-snapshot.js prints on someone else's machine, not against these.
+   * machine, which checks it through the browser wallet and hands it to the wallet. When a Safe owns the
+   * MerkleRedeems, they are the Safe transactions its owners sign instead, imported from Transaction Builder
+   * batch files, which this run writes next to the snapshots only for a Safe its check above found able to pay.
+   * Hold the device against the steps verify-snapshot.js prints on someone else's machine, not against these.
+   * Worked out before anything is published, so that a seeding that can't be built stops the run here.
    */
-  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename }) => ({
+  const seedings = snapshotInfos.map(({ chain, snapshot, period: week, status, filename, seeder, unready }) => ({
     ...chain,
     week,
     root: snapshot.merkleTree.root,
     amount: BigNumber.from(snapshot.droppedAmount),
     status,
-    // as written for IPFS above, which `node sign.js` reads the seeding from
+    // as written for IPFS below, which `node sign.js` reads the seeding from
     file: `.cache/${filename}`,
+    seeder,
+    unready,
   }));
+  const steps = executionSteps(seedings, { period: currentPeriod });
+  const seedingFilesToWrite = seedingFiles(seedings, { period: currentPeriod });
+
+  // the exact JSON the checks above ran on; what follows the gateway in each URL goes into kleros/court
+  await publishSnapshots(snapshotInfos, { upload: fileToIpfs });
+
+  for (const { path, contents } of seedingFilesToWrite) fs.writeFileSync(path, contents);
   console.log("");
-  for (const line of executionSteps(seedings)) console.log(line);
+  for (const line of steps) console.log(line);
   console.log("");
 };
 
 main().catch((error) => {
   // The whole error, as Node would print it, without the API keys that ethers puts in a failing request's URL.
-  console.error(redact(inspect(error, { depth: 5 })));
-  process.exit(1);
+  // Node writes to a pipe asynchronously on Linux and macOS, as when the monthly workflow tees the output, so
+  // the process exits once the error is written rather than at once, which would cut a long one short.
+  process.exitCode = 1;
+  process.stderr.write(`${redact(inspect(error, { depth: 5 }))}\n`, () => process.exit());
 });

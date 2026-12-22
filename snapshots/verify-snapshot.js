@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /*
- * Checks snapshot files again right before seeding, by anyone, from the files themselves:
+ * Checks a period's snapshots again right before seeding, by anyone, from the files themselves. It is given the
+ * IPFS URLs they were published at, which it downloads to .cache/, or files:
  *
+ *   node verify-snapshot.js https://cdn.kleros.link/ipfs/<cid>/snapshot-2026-09.json https://cdn.kleros.link/ipfs/<cid>/xdai-snapshot-2026-09.json
  *   node verify-snapshot.js .cache/snapshot-2026-09.json .cache/xdai-snapshot-2026-09.json
  *
  * For each file: the merkle tree and the amounts (see assertSnapshotIntegrity), that it covers its whole
@@ -11,159 +13,58 @@
  * it also checks that they split one reward. Once everything has passed, it prints the execution steps
  * cli.js prints, bridging included, for each period with a week left to seed: each seeding's link to the
  * page `node sign.js` serves, and the transaction the way the hardware wallet will show it, to hold against
- * the device when signing.
+ * the device when signing. When a Safe owns the MerkleRedeems, it writes the Safe's Transaction Builder batch
+ * files next to the snapshot files instead, and prints the hashes its owners' devices have to show, but only
+ * once each chain's Safe can pay for its week left to seed: it holds the drop, and the seeding, a batch that
+ * approves the drop and seeds the week, succeeds when simulated as the Safe. Until then it stops before writing
+ * or printing any of them, as a seeding signed before the Safe can pay can't be executed, and holds up the Safe's
+ * queue at its nonce.
  *
  * It doesn't repeat the run's reward, supply or KIP-86 checks, and it takes the stakes and the adjusted
  * supply from the files, so a file that is wrong but consistent with itself passes, whether its inputs
  * were wrong or it was forged. What it does bound is the loss: claims can't add up to more than the amount
- * the device will show. Needs the RPC URLs in .env. Exits non-zero on any failure.
+ * the device will show. It needs no key: a chain whose RPC URL isn't in .env is read through
+ * a public one. Exits non-zero on any failure. The checks are run by verifySnapshots in src/verify.js.
+ *
+ * With --report=<path>, it also writes what it found as JSON, for the monthly workflow's Slack message: always when
+ * the files passed, a Safe that can't seed yet included (`status` says which), and never when they didn't.
  */
 import dotenv from "dotenv";
-import { BigNumber, getDefaultProvider } from "ethers";
-import { readFileSync } from "fs";
-import { basename } from "path";
-import { CHAINS, KIP_86_EXCLUDED_ADDRESSES } from "./src/config.js";
-import { fetchSnapshotsIndex, snapshotFilename } from "./src/helpers/published-snapshots.js";
+import { getDefaultProvider } from "ethers";
+import { downloadSnapshot, isUrl } from "./src/helpers/download-snapshot.js";
+import { fetchSnapshotsIndex } from "./src/helpers/published-snapshots.js";
 import { redact } from "./src/helpers/redact.js";
-import {
-  assertClaimableOnChain,
-  assertDropSplit,
-  assertPinnedBlock,
-  assertSeedingWeek,
-  assertSnapshotIntegrity,
-} from "./src/invariants.js";
-import { executionSteps } from "./src/seeding.js";
+import { verifySnapshots, writingReport } from "./src/verify.js";
 
 dotenv.config();
 
-// The week a chain's snapshot of `period` is seeded as: its position in the index, or the next one.
-function weekOf(index, chainId, period) {
-  const entries = index[String(chainId)] ?? [];
-  const listed = entries.findIndex((entry) => entry.endsWith(`/${snapshotFilename(chainId, period)}`));
-  if (listed !== -1) return listed;
-  const [year, month] = period.split("-").map(Number);
-  const previous = snapshotFilename(chainId, new Date(Date.UTC(year, month - 2, 1)).toISOString().slice(0, 7));
-  if (!entries.length || !entries[entries.length - 1].endsWith(`/${previous}`)) {
-    throw new Error(`snapshots.json doesn't end with ${previous}, so the week ${period} would be seeded as is unknown`);
-  }
-  return entries.length;
-}
+const REPORT = "--report=";
 
 const main = async () => {
-  const files = process.argv.slice(2);
-  if (files.length === 0) throw new Error("Usage: node verify-snapshot.js <snapshot file>...");
-  const index = await fetchSnapshotsIndex();
-
-  const verified = [];
-  for (const file of files) {
-    const snapshot = JSON.parse(readFileSync(file, "utf8"));
-    const period = String(snapshot.startDate).slice(0, 7);
-    const chain = CHAINS.find(({ chainId }) => snapshotFilename(chainId, period) === basename(file));
-    if (!chain) throw new Error(`${file} isn't named like a ${period} snapshot of any chain the drop is on`);
-    // two candidates for one week would each pass, and print a seeding block of its own
-    if (verified.some((v) => v.chain.chainId === chain.chainId && v.period === period)) {
-      throw new Error(`${file} is a second ${period} snapshot of chain ${chain.chainId}: give one file per chain`);
-    }
-    const provider = getDefaultProvider(process.env[chain.rpcEnvVar]);
-    // the period's bounds come from the calendar, not the file, so a file that doesn't cover the whole month fails
-    const [year, month] = period.split("-").map(Number);
-    const startDate = new Date(Date.UTC(year, month - 1, 1));
-    const endDate = new Date(Date.UTC(year, month, 1));
-    const root = snapshot.merkleTree.root;
-    console.log(`${file}: chain ${chain.chainId}, ${period}, root ${root}`);
-
-    const { claims, dust } = assertSnapshotIntegrity(snapshot, {
-      chainId: chain.chainId,
-      startDate,
-      endDate,
-      endBlock: snapshot.blockHeight,
-      adjustedSupply: BigNumber.from(snapshot.adjustedSupply),
-      excludedAddresses: KIP_86_EXCLUDED_ADDRESSES,
-    });
-    console.log(`  ✓ ${claims} claims, each its pro-rata share, all proving against the root (${dust} wei of dust)`);
-    await assertPinnedBlock({ provider, chainId: chain.chainId, blockTag: snapshot.blockHeight, date: endDate });
-    console.log(`  ✓ read up to block ${snapshot.blockHeight}, the last one before ${endDate.toISOString()}`);
-
-    const week = weekOf(index, chain.chainId, period);
-    const status = await assertSeedingWeek({
-      provider,
-      chainId: chain.chainId,
-      merkleRedeem: chain.merkleRedeem,
-      token: chain.token,
-      week,
-      root,
-    });
-    console.log(
-      status === "seeded"
-        ? `  ✓ week ${week} is already seeded with this root`
-        : `  ✓ week ${week} is the next one to seed, after week ${week - 1}`
-    );
-    await assertClaimableOnChain({
-      provider,
-      chainId: chain.chainId,
-      merkleRedeem: chain.merkleRedeem,
-      week,
-      snapshot,
-    });
-    console.log(`  ✓ the deployed MerkleRedeem ${chain.merkleRedeem} accepts every claim as week ${week}`);
-    verified.push({ chain, period, snapshot, week, root, status, file });
+  const args = process.argv.slice(2);
+  const reportPath = args.find((arg) => arg.startsWith(REPORT))?.slice(REPORT.length);
+  const snapshots = args.filter((arg) => !arg.startsWith(REPORT));
+  if (snapshots.length === 0 || snapshots.some((arg) => arg.startsWith("-"))) {
+    throw new Error("Usage: node verify-snapshot.js [--report=<path>] <snapshot URL or file>...");
   }
-
-  // Both chains' files of one period have to split a single reward, of which each holds its share.
-  for (const period of new Set(verified.map(({ period }) => period))) {
-    const ofPeriod = verified.filter((v) => v.period === period);
-    if (ofPeriod.length !== CHAINS.length) {
-      console.log(
-        `${period}: ⚠ not every chain's file was given, so the split of the reward between them wasn't checked`
-      );
-      continue;
-    }
-    const drops = ofPeriod.map(({ chain, snapshot }) => ({
-      chainId: chain.chainId,
-      pnkDropRatio: chain.pnkDropRatio,
-      droppedAmount: BigNumber.from(snapshot.droppedAmount),
-    }));
-    const dropped = drops.reduce((sum, { droppedAmount }) => sum.add(droppedAmount), BigNumber.from(0));
-    // the shares round down, so the reward is at most a wei per chain more than they add up to, and now and
-    // then two rewards give the same shares
-    const rewards = [...Array(CHAINS.length).keys()]
-      .map((extra) => dropped.add(extra))
-      .filter((fullReward) => {
-        try {
-          assertDropSplit({ fullReward, drops });
-          return true;
-        } catch (error) {
-          return false;
-        }
-      });
-    if (!rewards.length) throw new Error(`The ${period} files' drops aren't the chains' shares of one reward`);
-    const supplies = new Set(ofPeriod.map(({ snapshot }) => BigNumber.from(snapshot.adjustedSupply).toString()));
-    if (supplies.size !== 1) throw new Error(`The ${period} files record different adjusted supplies`);
-    console.log(
-      `${period}: ✓ the chains' drops, ${dropped} wei in all, are their shares of one reward of ` +
-        `${rewards.join(" or ")} wei, over one adjusted supply (the reward itself isn't recomputed here)`
-    );
-  }
-
-  // Only once every check above has passed: the steps, with what to sign, for each period with a week to seed.
-  for (const period of new Set(verified.map(({ period }) => period))) {
-    const seedings = verified
-      .filter((v) => v.period === period)
-      .map(({ chain, snapshot, week, root, status, file }) => ({
-        ...chain,
-        week,
-        root,
-        amount: BigNumber.from(snapshot.droppedAmount),
-        status,
-        file,
-      }));
-    if (seedings.every(({ status }) => status === "seeded")) continue;
-    console.log(`\nAll checks passed. ${period}:`);
-    for (const line of executionSteps(seedings)) console.log(line);
-  }
+  await writingReport(reportPath, async () => {
+    const files = [];
+    for (const snapshot of snapshots) files.push(isUrl(snapshot) ? await downloadSnapshot(snapshot) : snapshot);
+    return verifySnapshots({
+      files,
+      index: await fetchSnapshotsIndex(),
+      providerFor: ({ chainId, rpcEnvVar, publicRpc }) => {
+        const url = process.env[rpcEnvVar];
+        if (!url) console.log(`Reading chain ${chainId} through ${publicRpc}, as ${rpcEnvVar} isn't set`);
+        return getDefaultProvider(url || publicRpc);
+      },
+    });
+  });
 };
 
 main().catch((error) => {
-  console.error(`\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}`);
-  process.exit(1);
+  // exits once the message is written: Node writes to a pipe asynchronously on Linux and macOS (see cli.js)
+  process.exitCode = 1;
+  const message = `\n✖ ${error.name === "InvariantError" ? "Invariant violated: " : ""}${redact(error.message)}\n`;
+  process.stderr.write(message, () => process.exit());
 });

@@ -1,0 +1,379 @@
+name: Monthly Snapshot
+# so each run is identifiable by its period in the Actions run list
+run-name: Monthly Snapshot ${{ inputs.period || '(the month before)' }}
+
+# Generates the monthly PNK airdrop snapshots (see snapshots/README.md) and pins them
+# to IPFS via Filebase, from master's code and the repository's secrets rather than
+# from someone's machine. It runs by itself on the 1st of each month, for the month
+# that just closed, and can be dispatched by hand: when the schedule didn't fire, for
+# another period, or with the escape hatches. The run's summary has the KIP-86
+# figures, the reward and the IPFS URLs. A second job then checks the published files
+# with verify-snapshot.js, and a third says in Slack how it went and what to do next.
+# A signer's own check, seeding and the kleros/court PR stay manual (see "After the
+# run" in snapshots/README.md).
+
+on:
+  schedule:
+    # 03:41 UTC on the 1st of every month. Every chain read is pinned to the period's last block, so
+    # a later start changes nothing about the output. The hours after midnight give the stake
+    # subgraphs time to index past the period, without which the run stops, and the odd minute keeps
+    # clear of the start of the hour, when GitHub delays or drops scheduled runs. GitHub doesn't
+    # promise the run, and disables the schedule of a public repository that goes 60 days without
+    # activity: with no Slack message by 06:00 UTC on the 1st, someone looks at the workflow's runs
+    # and dispatches it if there is none (see "Automation" in snapshots/README.md).
+    - cron: "41 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Period to generate, as YYYY-MM — empty for the month before this one"
+        required: false
+        type: string
+      lastamount:
+        description: "Total dropped last period, in wei — bypasses the snapshots.json lookup (see snapshots/README.md)"
+        required: false
+        type: string
+      force:
+        description: "Regenerate even if the published index already lists the period"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Runs wait for each other instead of running together. Two runs of a period make the same files, so
+# this only keeps the run list and Slack readable. `queue: max` keeps every run that waits: by default
+# only one does, and a newer one cancels it before any of its steps has run.
+concurrency:
+  group: monthly-snapshot
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  snapshot:
+    # never on a fork
+    if: github.repository == 'kleros/pnk-merkle-drop'
+    runs-on: ubuntu-latest
+    outputs:
+      period: ${{ steps.period.outputs.period }}
+      generated: ${{ steps.generate.outcome }}
+      ipfs: ${{ steps.ipfs.outputs.urls }}
+    defaults:
+      run:
+        # An explicit `shell: bash` makes GitHub run steps with `-o pipefail`
+        # (the implicit default shell does not) — without it, `node cli.js |
+        # tee` would report tee's exit code and a failed run would go green.
+        shell: bash
+    steps:
+      # What a run publishes is made by master's reviewed code, so a dispatch from another branch or a tag
+      # fails here and says why, where a job-level condition would skip the job without a word. It doesn't
+      # keep the secrets from other branches: repository secrets reach every branch's workflows. A
+      # scheduled run is always master's.
+      - name: Check the branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Dispatch the workflow from master, not $GITHUB_REF"
+            exit 1
+          fi
+
+      # Decided here, once, and handed to cli.js, so that the run's name in Slack and what cli.js generates
+      # can't differ, even for a run that crosses midnight. A scheduled run has no inputs, so its period is
+      # the month before the one it starts in, as is a dispatch's without one. That is read off the clock:
+      # re-running such a run in a later month generates the month before that one, so an older period is
+      # dispatched with `period`, which a re-run keeps.
+      - name: Resolve the period
+        id: period
+        env:
+          PERIOD_INPUT: ${{ inputs.period }}
+        run: |
+          if [ -n "$PERIOD_INPUT" ]; then
+            period="$PERIOD_INPUT"
+          else
+            now=$(date -u +%Y-%m)
+            year=$((10#${now%-*}))
+            month=$((10#${now#*-} - 1))
+            if [ "$month" -eq 0 ]; then year=$((year - 1)); month=12; fi
+            period=$(printf '%04d-%02d' "$year" "$month")
+          fi
+          # the whole value: it goes into the job's outputs, the artifact's name and the Slack message
+          # without repeating it, as it could carry workflow commands of its own
+          if ! [[ "$period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
+            echo "::error::period must look like YYYY-MM, such as 2026-11"
+            exit 1
+          fi
+          echo "period=$period" >> "$GITHUB_OUTPUT"
+          echo "This run generates $period."
+
+      # The secrets are given only to the steps that use them, as in snapshots-tests.yml, not to the
+      # dependency install, which runs third-party code (yarn packs the git dependencies from source).
+      - name: Check required secrets
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
+        run: |
+          missing=()
+          for name in ALCHEMY_ETH_MAINNET_RPC ALCHEMY_ARB_ONE_RPC ALCHEMY_GNOSIS_RPC FILEBASE_TOKEN SUBGRAPH_KLEROS_DISPLAY_GNOSIS; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing repository secrets: ${missing[*]} — see snapshots/.env.example"
+            exit 1
+          fi
+
+      # Installed and built the way snapshots-tests.yml does, which runs on every PR, except that
+      # corepack is enabled on the Node setup-node installs: that job's yarn cache needs it enabled
+      # before, this job has no cache, and Node stops bundling corepack from version 25 on.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # no dependency cache in a job that holds secrets
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+
+      # No install scripts: they are how most npm supply-chain attacks reach CI, and the run needs none
+      # of them (its native dependencies ship prebuilt binaries for linux-x64; the self-test loads them).
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_SCRIPTS: "false"
+        run: yarn install --immutable
+
+      # @kleros/merkle-tree's entry point is a gitignored build output, which yarn 4 doesn't build on
+      # install. Its own `build` and `prepare` fail here (yarn's shell finds no file for `build`'s
+      # `build:*` glob, and `prepare` calls npm-run-all, a root dependency the workspace can't run),
+      # and `main`, the file Node loads, is what build:commonjs makes.
+      - name: Build the merkle-tree workspace
+        run: yarn workspace @kleros/merkle-tree run build:commonjs
+
+      # The live suite comes first, as in a local run (see "Usage" in snapshots/README.md): it checks the
+      # two things the run can't check itself, that no KIP-86 source has gone missing from the configuration
+      # and that the RPCs still answer the eth_call state overrides the run's checks rely on.
+      - name: Run the live tests
+        working-directory: snapshots
+        timeout-minutes: 15
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+        run: yarn test:live
+
+      # cli.js checks the period itself (the format, that it is over, that the published index doesn't
+      # list it already unless forced) before it reads anything, and stops before publishing on any
+      # check that fails (see "Safety checks" in snapshots/README.md).
+      - name: Generate the snapshots
+        id: generate
+        working-directory: snapshots
+        timeout-minutes: 330
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_ARB_ONE_RPC: ${{ secrets.ALCHEMY_ARB_ONE_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          FILEBASE_TOKEN: ${{ secrets.FILEBASE_TOKEN }}
+          # The mainnet subgraph is served from the public studio URL (same value
+          # as .env.example); only the Gnosis one embeds a The Graph API key.
+          SUBGRAPH_KLEROS_DISPLAY_MAINNET: https://api.studio.thegraph.com/query/61738/kleros-display-mainnet/version/latest
+          SUBGRAPH_KLEROS_DISPLAY_GNOSIS: ${{ secrets.SUBGRAPH_KLEROS_DISPLAY_GNOSIS }}
+          PERIOD: ${{ steps.period.outputs.period }}
+          LASTAMOUNT: ${{ inputs.lastamount }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=("--period=$PERIOD")
+          if [ -n "$LASTAMOUNT" ]; then args+=("--lastamount=$LASTAMOUNT"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force"); fi
+          node cli.js "${args[@]}" 2>&1 | tee run.log
+
+      # The snapshots the run pinned, and nothing else. cli.js only succeeds once it has written them, so
+      # finding none fails the run. It also writes a Safe's batch files once the Safe can pay, which are left
+      # out: the verify job uploads the ones it writes from the published files.
+      - uses: actions/upload-artifact@v7
+        if: steps.generate.outcome == 'success'
+        with:
+          name: snapshots-${{ steps.period.outputs.period }}
+          # .cache is a dotted path, which upload-artifact skips by default
+          include-hidden-files: true
+          path: snapshots/.cache/*snapshot-*.json
+          retention-days: 90
+          if-no-files-found: error
+
+      # What cli.js reports, on the run's page, from [1/4] so that the KIP-86 total the operator
+      # cross-checks against DeBank comes with the reward and the IPFS URLs. It stops before the
+      # execution steps: they are signed from what verify-snapshot.js prints on a second person's
+      # machine, not from these (see "Signing" in snapshots/README.md), and they stay in the log.
+      - name: Summarize the run
+        if: always() && steps.generate.outcome != 'skipped'
+        run: |
+          summary=$(sed -n '/^\[1\/4\]/,$p' snapshots/run.log | sed '/^Execution Steps/,$d')
+          # a run that stopped before [1/4] shows how it ended instead
+          if [ -z "$summary" ]; then summary=$(tail -n 30 snapshots/run.log); fi
+          printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+      # The URLs the run pinned, for the Slack message: only what looks like one, from where cli.js lists
+      # them, so that nothing else from the log can reach Slack.
+      - name: Note the IPFS URLs
+        id: ipfs
+        if: always() && steps.generate.outcome == 'success'
+        run: |
+          urls=$(sed -n '/^IPFS URLs:/,/^Execution Steps/p' snapshots/run.log \
+            | { grep -oE 'https://cdn\.kleros\.link/ipfs/[A-Za-z0-9/._-]+' || true; } | tr '\n' ' ')
+          echo "urls=$urls" >> "$GITHUB_OUTPUT"
+
+  # Checks what the first job published, the way a signer does: verify-snapshot.js, on the files downloaded from
+  # IPFS. It catches a wrong or broken upload before anyone is asked to sign. It can't vouch for GitHub itself, whose
+  # runner it shares with what it checks, so a signer still runs the same command on their own machine (see
+  # "Verifying snapshots before seeding" in snapshots/README.md). It is a job of its own so that it never holds
+  # FILEBASE_TOKEN, and so that it can be re-run alone, once a Safe has been funded for instance: a re-run job gets
+  # the snapshot job's outputs again, and the Slack job runs again after it.
+  verify:
+    # runs only once the snapshot job has succeeded, so never on a fork
+    needs: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      report: ${{ steps.verify.outputs.report }}
+      ethereum-batch: ${{ steps.ethereum-batch.outputs.artifact-url }}
+      gnosis-batch: ${{ steps.gnosis-batch.outputs.artifact-url }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # installed as in the snapshot job, without the merkle-tree build, which verify-snapshot.js doesn't use
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_SCRIPTS: "false"
+        run: yarn install --immutable
+
+      - name: Get the files the run generated
+        uses: actions/download-artifact@v8
+        with:
+          name: snapshots-${{ needs.snapshot.outputs.period }}
+          path: generated
+
+      # The report is what Slack is told, so it only becomes an output once the published files are also, byte for
+      # byte, the generated ones: that is what ties what is signed to the run, and what notices a missing URL. A
+      # Safe short of funds isn't a wrong snapshot: the job stays green, with a warning, and the message asks for
+      # the funds. A seeding that would fail for another reason fails the job, with a report that says so.
+      - name: Verify the published files
+        id: verify
+        working-directory: snapshots
+        env:
+          ALCHEMY_ETH_MAINNET_RPC: ${{ secrets.ALCHEMY_ETH_MAINNET_RPC }}
+          ALCHEMY_GNOSIS_RPC: ${{ secrets.ALCHEMY_GNOSIS_RPC }}
+          IPFS_URLS: ${{ needs.snapshot.outputs.ipfs }}
+        run: |
+          read -ra urls <<< "$IPFS_URLS"
+          code=0
+          node verify-snapshot.js --report=report.json "${urls[@]}" 2>&1 | tee verify.log || code=$?
+          # the checks, without the steps to sign, which are followed from a signer's own output
+          printf '```\n%s\n```\n' "$(sed '/^Execution Steps/,$d' verify.log)" >> "$GITHUB_STEP_SUMMARY"
+          for generated in ../generated/*.json; do
+            if ! cmp "$generated" ".cache/${generated##*/}"; then
+              echo "::error::The published ${generated##*/} isn't the file the run generated, or wasn't downloaded"
+              exit 1
+            fi
+          done
+          if [ ! -f report.json ]; then exit 1; fi
+          echo "report=$(cat report.json)" >> "$GITHUB_OUTPUT"
+          if grep -q '"status":"unfunded"' report.json; then
+            echo "::warning::The snapshots are verified, but a Safe can't pay for its seeding yet: fund it, then re-run this job"
+            exit 0
+          fi
+          exit "$code"
+
+      # A Safe's Transaction Builder batch files, once a Safe owns the MerkleRedeems and can pay: nothing else, and not
+      # zipped, so that a signer can drag them in as saved. There are none before that. They are public like the
+      # rest of the run, and hold no secret and no signature. A failed upload doesn't fail the job: a signer's
+      # own check writes the same files. `name` is the file's, which the action gives it anyway, for `overwrite`, which
+      # a re-run needs, to find it.
+      - name: Keep Ethereum's batch file
+        id: ethereum-batch
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: safe-ethereum-${{ needs.snapshot.outputs.period }}.json
+          path: snapshots/.cache/safe-ethereum-${{ needs.snapshot.outputs.period }}.json
+          archive: false
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Keep Gnosis's batch file
+        id: gnosis-batch
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: safe-gnosis-${{ needs.snapshot.outputs.period }}.json
+          path: snapshots/.cache/safe-gnosis-${{ needs.snapshot.outputs.period }}.json
+          archive: false
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # Says in Slack how the run went, since nobody starts a scheduled run and so nobody is watching it. It is a job
+  # of its own so that it also speaks for a run whose jobs never got to their last step. It installs nothing: what
+  # builds the message has no dependencies.
+  notify:
+    needs: [snapshot, verify]
+    # always(): also after a failed or cancelled run. Never on a fork.
+    if: always() && github.repository == 'kleros/pnk-merkle-drop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The message is made of the jobs' outcomes, links and verify-snapshot.js's report, and of no line of a log: RPC
+      # and subgraph errors quote the keyed URL they failed on, and GitHub masks secrets in its own log, not in what
+      # curl sends. SLACK_WEBHOOK_URL is a Slack incoming webhook (https://hooks.slack.com/services/...), whose channel
+      # is chosen where it is created. A scheduled run without it fails here, so that it isn't a green run nobody heard
+      # of: GitHub then emails whoever last changed the schedule. A dispatched one only warns, as someone is looking
+      # at it.
+      #
+      # After a failure, the message asks to run the workflow again, not to re-run the run: a re-run uses the
+      # commit the run had, so it doesn't see a fix merged since. Funding a Safe changes no code, so there it asks
+      # to re-run the verify job.
+      - name: Tell Slack
+        working-directory: snapshots
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SNAPSHOT_RESULT: ${{ needs.snapshot.result }}
+          GENERATED: ${{ needs.snapshot.outputs.generated }}
+          PERIOD: ${{ needs.snapshot.outputs.period }}
+          IPFS_URLS: ${{ needs.snapshot.outputs.ipfs }}
+          REPORT: ${{ needs.verify.outputs.report }}
+          ETHEREUM_BATCH_URL: ${{ needs.verify.outputs.ethereum-batch }}
+          GNOSIS_BATCH_URL: ${{ needs.verify.outputs.gnosis-batch }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              echo "::error::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this scheduled run went (the snapshot job: $SNAPSHOT_RESULT)"
+              exit 1
+            fi
+            echo "::warning::The SLACK_WEBHOOK_URL secret isn't set, so nobody was told how this run went"
+            exit 0
+          fi
+          node slack-message.js \
+            | curl -sS --fail-with-body --max-time 30 --retry 3 -X POST -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"
